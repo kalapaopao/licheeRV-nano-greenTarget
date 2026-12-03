@@ -4,7 +4,7 @@
 #   wsl -e bash tools/run_host_tests.sh
 #
 # 每项打印最后一行结论；全部通过时最后输出 ALL_DONE。
-cd /mnt/e/study/LicheeRV/licheeRV-nano-greenTarget || exit 1
+cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
 set -e
 
 # 带 PASS/FAIL 计数的测试：编译 + 跑，打印最后一行
