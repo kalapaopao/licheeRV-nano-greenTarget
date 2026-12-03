@@ -377,7 +377,7 @@ logs/
 
 ### 5.2 `mcu.csv`（10 列）
 
-`rx_us`（本地接收时刻）、`seq`、`state`（0 STATIC / 1 FLIGHT / 2 STOP）、
+`rx_us`（本地接收时刻）、`seq`、`state`（0 STATIC / 1 PRE_LAUNCH / 2 FLIGHT / 3 STOP（新版；旧日志仍按原枚举解释））、
 `flags`（bit0 IMU_VALID / bit1 BIAS_READY / bit2 ACC_VALID）、
 `roll,pitch,yaw`（度）、`gx,gy,gz`（度/秒）。
 

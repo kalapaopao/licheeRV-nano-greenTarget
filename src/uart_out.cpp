@@ -497,7 +497,8 @@ void UartOut::maybe_print_mcu(double now_ms) {
   last_print_ms_ = now_ms;
 
   const McuState& m = last_mcu_;
-  const char* st = (m.state == kMcuStateFlight)   ? "FLIGHT"
+  const char* st = (m.state == kMcuStatePreLaunch) ? "PRE_LAUNCH"
+                   : (m.state == kMcuStateFlight) ? "FLIGHT"
                    : (m.state == kMcuStateStop) ? "STOP"
                                                 : "STATIC";
   const int age_ms = (last_mcu_ms_ < 0.0) ? -1 : static_cast<int>(now_ms - last_mcu_ms_);

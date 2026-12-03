@@ -146,7 +146,7 @@ GREEN_STAT frames=1200 hits=980 rate=81.7%
 | 字段 | 含义 | 陷阱 |
 |---|---|---|
 | `seq` | 电控帧的序号（0~255 循环） | **不能用来对齐视觉**：协议 §4.5 说明 0x02 不带时间戳、也不回显我们的序号 |
-| `state` | `STATIC`(0) / `FLIGHT`(1) / `STOP`(2) | **录像就是靠 STATIC→FLIGHT 这个边沿触发的** |
+| `state` | `STATIC`(0) / `PRE_LAUNCH`(1) / `FLIGHT`(2) / `STOP`(3) | **进入 FLIGHT 时触发录像；PRE_LAUNCH 不触发** |
 | `flags` | 位标志，括号里是解出来的三位 | `imu=0` 时下面 6 个 IMU 值是电控发的 0.0，**不是真的零姿态** |
 | `roll/pitch/yaw` | 电控姿态角（度） | |
 | `gx/gy/gz` | 三轴角速度（度/秒） | "飞镖怎么转"就看这三个 |

@@ -190,10 +190,14 @@ int main() {
     check(log.stats().sessions == 0, "触发前不建会话");
     check(log.stats().open == 0, "触发前不落盘");
 
+    log.on_mcu(mcu_state(gt::kMcuStatePreLaunch, 10), 1900000);
+    usleep(150 * 1000);
+    check(log.stats().sessions == 0 && log.stats().open == 0, "PRE_LAUNCH 不触发录像");
+
     // 起飞边沿
     log.on_mcu(mcu_state(gt::kMcuStateFlight, 11), 2000000);
     usleep(150 * 1000);
-    check(log.stats().sessions == 1, "STATIC→FLIGHT 建了 1 个会话");
+    check(log.stats().sessions == 1, "PRE_LAUNCH→FLIGHT 建了 1 个会话");
     check(log.stats().open == 1, "触发后会话处于打开状态");
 
     // 飞行中继续记

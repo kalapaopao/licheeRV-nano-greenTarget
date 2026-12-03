@@ -74,6 +74,7 @@ static unsigned g_video_preroll_ms=3000;
 static int g_osd_scale=1;      // 字号倍数（1..3）；字库本身已是 8×16，scale=1 就够看
 // 电控 STATE 的短标签（OSD 只有 ASCII 字库）
 static const char* mcu_state_txt(uint8_t s){
+    if(s==gt::kMcuStatePreLaunch)return "PRE_LAUNCH";
     if(s==gt::kMcuStateFlight)return "FLIGHT";
     if(s==gt::kMcuStateStop)return "STOP";
     return "STATIC";

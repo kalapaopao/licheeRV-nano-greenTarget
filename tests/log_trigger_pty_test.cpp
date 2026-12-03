@@ -3,7 +3,7 @@
 // 验的是接线而不是算法（算法在 tests/frame_log_test.cpp 里单测）：
 //   1. UartOut 收到的真 0x02 帧能触发 FrameLog 建会话（sink 挂上了、时钟用对的）；
 //   2. tx_enable=false 时一个字节都不发（纯采集模式），但照样能收；
-//   3. STATE=1 → 会话开；STATE=0 → postroll 后会话关；
+//   3. STATE=2 → 会话开；STATE=0 → postroll 后会话关；
 //   4. mcu.csv 里能看到那几帧（含 STATE 值）。
 //
 // 编译（WSL / Linux 主机）：
@@ -68,10 +68,10 @@ int read_some(int fd, int ms) {
   return total;
 }
 
-// 电控文档 §6.3（SEQ=7 STATE=1 FLIGHT FLAGS=0x07）
-const unsigned char kFlight[33] = {0xA5, 0x5A, 0x1A, 0x07, 0x02, 0x01, 0x07, 0x00, 0x00, 0x80, 0x3F,
+// 电控文档 §6.3（SEQ=7 STATE=2 FLIGHT FLAGS=0x07）
+const unsigned char kFlight[33] = {0xA5, 0x5A, 0x1A, 0x07, 0x02, 0x02, 0x07, 0x00, 0x00, 0x80, 0x3F,
                                    0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x60, 0x40, 0x00, 0x00, 0x80,
-                                   0x40, 0x00, 0x00, 0xA8, 0xC0, 0x00, 0x00, 0xD8, 0x40, 0x73, 0x88};
+                                   0x40, 0x00, 0x00, 0xA8, 0xC0, 0x00, 0x00, 0xD8, 0x40, 0xF1, 0x6C};
 // 电控文档 §6.4（SEQ=0 STATE=0 STATIC FLAGS=0）
 const unsigned char kIdle[33] = {0xA5, 0x5A, 0x1A, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
                                  0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -185,7 +185,7 @@ int main() {
   }
   check(!listing.empty(), "生成了会话目录", listing);
   const std::string mcu = slurp(std::string(base) + "/rec/" + listing + "/mcu.csv");
-  check(mcu.find(",1,7,") != std::string::npos, "mcu.csv 里有 STATE=1 FLAGS=0x07 那行");
+  check(mcu.find(",2,7,") != std::string::npos, "mcu.csv 里有 STATE=2 FLAGS=0x07 那行");
   const std::string meta = slurp(std::string(base) + "/rec/" + listing + "/meta.txt");
   check(meta.find("mode=trigger") != std::string::npos, "meta.txt 记录了 trigger 模式");
 

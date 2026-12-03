@@ -45,15 +45,15 @@ def main() -> int:
         if cycle > 0.0:
             # 循环模式：每 20s 一轮（10s 静止 / 6s 飞行 / 4s 停止）
             e = el % cycle
-            state = 0 if e < 10.0 else (1 if e < 16.0 else (2 if e < 20.0 else 0))
+            state = 0 if e < 10.0 else (2 if e < 16.0 else (3 if e < 20.0 else 0))
         else:
             # 单次模式：15s 静止（等相机起来）→ 6s 飞行 → 4s 撞击后停止 → 回到静止
             if el < 15.0:
                 state = 0
             elif el < 21.0:
-                state = 1
-            elif el < 25.0:
                 state = 2
+            elif el < 25.0:
+                state = 3
             else:
                 state = 0
         t = el

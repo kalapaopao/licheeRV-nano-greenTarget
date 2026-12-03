@@ -19,7 +19,7 @@ import time
 import tty
 
 DEV = sys.argv[1] if len(sys.argv) > 1 else "/dev/ttyS1"
-STATE = {0: "STATIC", 1: "FLIGHT", 2: "STOP"}
+STATE = {0: "STATIC", 1: "PRE_LAUNCH", 2: "FLIGHT", 3: "STOP"}
 
 
 def crc16(data):

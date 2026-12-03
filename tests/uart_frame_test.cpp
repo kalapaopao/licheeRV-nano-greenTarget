@@ -168,11 +168,11 @@ void test_seq_wraps() {
 // ---------------------------------------------------------------------------
 // 反方向（电控 → 视觉，CMD=0x02 / 33 字节）：解码 + 流式解析
 // ---------------------------------------------------------------------------
-// 电控文档 §6.3：SEQ=7 STATE=1 FLAGS=0x07 roll=1.0 pitch=-2.0 yaw=3.5 gx=4.0 gy=-5.25 gz=6.75
-static const uint8_t kMcuFrame[] = {0xA5, 0x5A, 0x1A, 0x07, 0x02, 0x01, 0x07, 0x00, 0x00, 0x80,
+// 电控文档 §6.3：SEQ=7 STATE=2 FLAGS=0x07 roll=1.0 pitch=-2.0 yaw=3.5 gx=4.0 gy=-5.25 gz=6.75
+static const uint8_t kMcuFrame[] = {0xA5, 0x5A, 0x1A, 0x07, 0x02, 0x02, 0x07, 0x00, 0x00, 0x80,
                                     0x3F, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x60, 0x40, 0x00,
                                     0x00, 0x80, 0x40, 0x00, 0x00, 0xA8, 0xC0, 0x00, 0x00, 0xD8,
-                                    0x40, 0x73, 0x88};
+                                    0x40, 0xF1, 0x6C};
 // 电控文档 §6.4：SEQ=0 STATE=0 FLAGS=0 全零心跳
 static const uint8_t kMcuIdle[] = {0xA5, 0x5A, 0x1A, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00,
                                    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -192,6 +192,17 @@ void test_decode_mcu_frame() {
   check(gt::decode_mcu_frame(kMcuIdle, 33, &m) == 0, "decode idle frame ok");
   check(m.state == 0 && m.flags == 0 && near(m.yaw, 0.0f), "idle frame all zero");
 
+  for (uint8_t state = 0; state <= 3; ++state) {
+    uint8_t wire[33];
+    memcpy(wire, kMcuFrame, sizeof(wire));
+    wire[5] = state;
+    const uint16_t crc = gt::crc16_ccitt_false(wire + 2, 29);
+    wire[31] = static_cast<uint8_t>(crc);
+    wire[32] = static_cast<uint8_t>(crc >> 8);
+    check(gt::decode_mcu_frame(wire, sizeof(wire), &m) == 0 && m.state == state,
+          "all four STATE values decode unchanged");
+  }
+
   // 失败路径
   check(gt::decode_mcu_frame(kMcuFrame, 32, &m) == -1, "wrong length rejected");
   uint8_t bad[33];
@@ -199,7 +210,7 @@ void test_decode_mcu_frame() {
   bad[10] ^= 0x01;
   check(gt::decode_mcu_frame(bad, 33, &m) == -2, "bad crc rejected");
   memcpy(bad, kMcuFrame, 33);
-  bad[5] = 3; /* STATE 只允许 0/1/2 */
+  bad[5] = 4; /* STATE 只允许 0/1/2/3 */
   bad[31] = 0;
   bad[32] = 0;
   const uint16_t c = gt::crc16_ccitt_false(bad + 2, 29);

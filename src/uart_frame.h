@@ -69,8 +69,9 @@ static const int kV2McuFrameLen = 33;    // 2 + 1 + 1 + 1 + 26 + 2
 
 // STATE 枚举（协议 §4.2，是枚举不是位域）
 static const uint8_t kMcuStateStatic = 0;
-static const uint8_t kMcuStateFlight = 1;
-static const uint8_t kMcuStateStop = 2;
+static const uint8_t kMcuStatePreLaunch = 1;
+static const uint8_t kMcuStateFlight = 2;
+static const uint8_t kMcuStateStop = 3;
 
 // FLAGS 位域（协议 §4.3）
 static const uint8_t kMcuFlagImuValid = 0x01;
@@ -79,7 +80,7 @@ static const uint8_t kMcuFlagAccValid = 0x04;
 
 struct McuState {
   uint8_t seq = 0;
-  uint8_t state = kMcuStateStatic;   // 0 静止 / 1 飞行 / 2 停止
+  uint8_t state = kMcuStateStatic;   // 0 STATIC / 1 PRE_LAUNCH / 2 FLIGHT / 3 STOP
   uint8_t flags = 0;                 // bit0 IMU_VALID / bit1 BIAS_READY / bit2 ACC_VALID
   float roll = 0.0f;                 // 度（镖体系）
   float pitch = 0.0f;

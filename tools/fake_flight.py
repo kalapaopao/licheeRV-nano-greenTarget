@@ -47,17 +47,17 @@ while True:
     if el < STATIC_S:
         state = 0
     elif el < STATIC_S + FLIGHT_S:
-        state = 1
-    else:
         state = 2
+    else:
+        state = 3
     # 飞行中给点真实姿态变化
     k = max(0.0, el - STATIC_S)
-    roll = 5.0 + (k * 12.0 if state == 1 else 0.0)
-    pitch = -8.0 + (k * 3.0 if state == 1 else 0.0)
-    yaw = -30.0 + (k * 8.0 if state == 1 else 0.0)
-    gx = 30.0 if state == 1 else 0.2
-    gy = -20.0 if state == 1 else 0.1
-    gz = 15.0 if state == 1 else 0.05
+    roll = 5.0 + (k * 12.0 if state == 2 else 0.0)
+    pitch = -8.0 + (k * 3.0 if state == 2 else 0.0)
+    yaw = -30.0 + (k * 8.0 if state == 2 else 0.0)
+    gx = 30.0 if state == 2 else 0.2
+    gy = -20.0 if state == 2 else 0.1
+    gz = 15.0 if state == 2 else 0.05
     try:
         os.write(master, frame(seq, state, 0x07, roll, pitch, yaw, gx, gy, gz))
     except OSError:
