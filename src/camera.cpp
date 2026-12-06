@@ -761,12 +761,12 @@ int main(int argc,char** argv){
     if(g_http_on){
     server=socket(AF_INET,SOCK_STREAM,0);if(server<0)return 2;
     int reuse=1;setsockopt(server,SOL_SOCKET,SO_REUSEADDR,&reuse,sizeof(reuse));
+    // 网页服务只走 USB 直连（Wi-Fi 链路已移除）。绑定 INADDR_ANY，
+    // 这样 USB 的两块网卡（10.133.124.1 / 10.133.125.1）都能打开预览。
     sockaddr_in address{};address.sin_family=AF_INET;address.sin_port=htons(8081);
-    const char*web_ip=getenv("WEB_IP_BIND")?getenv("WEB_IP_BIND"):argv[1];
-    if(!strcmp(web_ip,"auto"))address.sin_addr.s_addr=INADDR_ANY;
-    else if(inet_pton(AF_INET,web_ip,&address.sin_addr)!=1){perror("HTTP parse");close(server);return 2;}
+    address.sin_addr.s_addr=INADDR_ANY;
     if(bind(server,reinterpret_cast<sockaddr*>(&address),sizeof(address)) || listen(server,4)){perror("HTTP bind");close(server);return 2;}
-    DIAGF(gt::kDiagBoot, "WEB_BIND ip=%s\n",web_ip);
+    DIAGF(gt::kDiagBoot, "WEB_BIND ip=0.0.0.0 (usb only)\n");
     }else{
         DIAGF(gt::kDiagBoot, "WEB_SKIPPED (http_enable=false)\n");
     }

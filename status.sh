@@ -18,7 +18,7 @@ echo "clock_reg=$CLK   (0x00210001 = 36MHz 加速态, 0x00200001 = 原始)"
 
 echo
 echo "== 串口链路（内核计数，最权威）=="
-DEV=$(grep -hE '^uart_device:' "$ROOT"/config.yaml 2>/dev/null | awk '{print $2}')
+DEV=$(grep -hE '^uart_device:' "$ROOT"/config/*.yaml 2>/dev/null | awk '{print $2}' | head -n 1)
 echo "设备=$DEV"
 # /proc/tty/driver/serial 第 N 行对应 /dev/ttySN；rx 是内核收到的字节数
 if [ -n "${DEV:-}" ] && [ -r /proc/tty/driver/serial ]; then
@@ -89,4 +89,4 @@ fi
 
 echo
 echo "== 配置摘要 =="
-grep -hE '^(uart_enable|uart_tx_enable|uart_device|log_enable|log_mode|print_enable|display_enable|record_enable):' "$ROOT"/config.yaml 2>/dev/null | sed 's/^/  config.yaml: /'
+grep -hE '^(uart_enable|uart_tx_enable|uart_device|log_enable|log_mode|print_enable|display_enable|record_enable):' "$ROOT"/config/*.yaml 2>/dev/null | sed 's/^/  config: /'

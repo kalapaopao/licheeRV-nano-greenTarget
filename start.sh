@@ -8,9 +8,17 @@ ORIG_ARGS="$*"
 #   exec 会去 PATH 里找而不是当前目录，直接 rc=127 失败（实测踩过）。
 SELF="$(cd "$(dirname "$0")" 2>/dev/null && pwd)/$(basename "$0")"
 ROOT=/code/fly_LicheeRV
-CONFIG=${FLY_CONFIG_FILE:-$ROOT/config.yaml}
-# Auto-boot mode: use a dedicated always-on config, do not disturb the
-# interactive config.yaml used for manual runs / tests.
+# 配置按模块拆分到 config/ 目录，每个模块一个文件：
+#   camera.yaml  曝光/增益/黑电平/JPEG 画质/裁剪
+#   track.yaml   内参/光轴补偿/多目标筛选/卡尔曼
+#   uart.yaml    串口
+#   record.yaml  记录与自动重启
+#   system.yaml  运行时长/预览/检测/OSD/诊断
+# 可用 FLY_CONFIG_DIR 指向别的目录（测试用）；只读该目录下的 *.yaml。
+# 配置只有一个来源：config/ 目录下的模块文件（camera/track/uart/record/system）。
+# 用 FLY_CONFIG_DIR 可以指向别的目录（调试变体配置用）。
+CONFIG_DIR=${FLY_CONFIG_DIR:-$ROOT/config}
+CONFIG="$CONFIG_DIR"   # 日志里显示用
 
 # Limited flat-YAML reader: no eval/source, no nested structures, no silent typos.
 config_error() { echo "CONFIG_ERROR: $*" >&2; exit 2; }
@@ -58,7 +66,6 @@ CAM_CROP_WIDTH=0
 RUN_SECONDS=120
 RECORD_ENABLE=false
 RECORDING=0
-WEB_BIND=auto
 DISPLAY_ENABLE=true
 # 网页服务（MJPEG 预览/抓图）。关掉可省 CPU，但录像不受影响
 HTTP_ENABLE=true
@@ -135,18 +142,23 @@ PRINT_MCU=true
 PRINT_LOG=true
 PRINT_AVI=true
 
-[ -r "$CONFIG" ] || config_error "missing/unreadable $CONFIG"
+[ -d "$CONFIG_DIR" ] || config_error "missing config dir $CONFIG_DIR"
+CONFIG_FILES=$(ls -1 "$CONFIG_DIR"/*.yaml 2>/dev/null || true)
+[ -n "$CONFIG_FILES" ] || config_error "no *.yaml found in $CONFIG_DIR"
+# 每个键整套配置里只能出现一次：跨文件重复也报错（防止两个模块写同一个键）
 seen=' '
-while IFS= read -r line || [ -n "$line" ]; do
+for cfg in $CONFIG_FILES; do
+    [ -r "$cfg" ] || config_error "unreadable $cfg"
+    while IFS= read -r line || [ -n "$line" ]; do
     line=$(printf '%s' "$line" | tr -d '\r')
     line=${line%%#*}
     case "$line" in *[![:space:]]*) ;; *) continue;; esac
-    case "$line" in *:*) ;; *) config_error "expected key: value in $CONFIG";; esac
+    case "$line" in *:*) ;; *) config_error "expected key: value in $cfg";; esac
     key=$(printf '%s' "${line%%:*}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
     value=$(printf '%s' "${line#*:}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-    [ -n "$value" ] || config_error "empty value for $key"
+    [ -n "$value" ] || config_error "empty value for $key (in $cfg)"
     case "$value" in *:*) config_error "nested/complex YAML is unsupported for $key";; esac
-    case "$seen" in *" $key "*) config_error "duplicate key $key";; esac
+    case "$seen" in *" $key "*) config_error "duplicate key $key (in $cfg)";; esac
     seen="$seen$key "
     case "$key" in
         exposure_mode) EXPOSURE_MODE=$value;;
@@ -167,7 +179,6 @@ while IFS= read -r line || [ -n "$line" ]; do
         cam_crop_width) CAM_CROP_WIDTH=$value;;
         run_seconds) RUN_SECONDS=$value;;
         record_enable) RECORD_ENABLE=$value;;
-        web_ip) WEB_BIND=$value;;
         display_enable) DISPLAY_ENABLE=$value;;
         http_enable) HTTP_ENABLE=$value;;
         detect_sample_steps) DETECT_SAMPLE_STEPS=$value;;
@@ -231,13 +242,13 @@ while IFS= read -r line || [ -n "$line" ]; do
         print_mcu) PRINT_MCU=$value;;
         print_log) PRINT_LOG=$value;;
         print_avi) PRINT_AVI=$value;;
-        *) config_error "unknown key $key";;
+        *) config_error "unknown key $key (in $cfg)";;
     esac
-done < "$CONFIG"
+    done < "$cfg"
+done
 
 case "$EXPOSURE_MODE" in manual|auto) ;; *) config_error 'exposure_mode must be manual or auto';; esac
 case "$RECORD_ENABLE" in true|false) ;; *) config_error 'record_enable must be true or false';; esac
-case "$WEB_BIND" in auto|usb|wifi) ;; *) config_error 'web_ip must be auto, usb or wifi';; esac
 case "$DISPLAY_ENABLE" in true|false) ;; *) config_error 'display_enable must be true or false';; esac
 case "$HTTP_ENABLE" in true|false) ;; *) config_error 'http_enable must be true or false';; esac
 validate_integer detect_sample_steps "$DETECT_SAMPLE_STEPS" 1 4
@@ -429,14 +440,11 @@ mkdir "$LOCK"
 OWN_LOCK=1
 printf '%s\n' "$$" > "$LOCK/supervisor.pid"
 export LD_LIBRARY_PATH=/mnt/system/usr/lib:/mnt/system/usr/lib/3rd:/usr/bin/lib
-# Listen on actual Wi-Fi IP; fallback USB NCM so browsers on either link can preview.
-WEB_IP=$(ifconfig wlan0 2>/dev/null | awk '/inet addr:/ {sub(/^addr:/, "", $2); print $2; exit}')
-[ -n "$WEB_IP" ] || WEB_IP=10.133.124.1
-case "$WEB_BIND" in
-    auto) export WEB_IP_BIND=auto; WEB_IP=0.0.0.0;;
-    usb)  export WEB_IP_BIND=10.133.124.1; WEB_IP=10.133.124.1;;
-    wifi) export WEB_IP_BIND=$(ifconfig wlan0 2>/dev/null | awk '/inet addr:/ {sub(/^addr:/, "", $2); print $2; exit}'); WEB_IP=$WEB_IP_BIND;;
-esac
+# 预览只走 USB NCM（10.133.124.1）。Wi-Fi 链路已移除，不再探测 wlan0。
+# 绑定 0.0.0.0 = 所有本机地址（含 USB 的 10.133.124.1 与 10.133.125.1），
+# 这样浏览器无论走哪个 USB 网卡都能打开；没有其它网卡时等价于只服务 USB。
+export WEB_IP_BIND=auto
+WEB_IP=10.133.124.1
 export DISPLAY_ENABLE="$DISPLAY_ENABLE"
 export HTTP_ENABLE="$HTTP_ENABLE"
 export DETECT_SAMPLE_STEPS="$DETECT_SAMPLE_STEPS"

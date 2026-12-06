@@ -21,20 +21,20 @@ wsl -e bash /mnt/e/study/LicheeRV/licheeRV-nano-greenTarget/build.sh
 # 部署
 $key="$env:USERPROFILE\.ssh\licheepi_root_ed25519"
 scp -i $key build\bin\camera root@10.133.124.1:/code/fly_LicheeRV/camera
-scp -i $key start.sh status.sh root@10.133.124.1:/code/fly_LicheeRV/
-scp -i $key config.yaml root@10.133.124.1:/code/fly_LicheeRV/
+scp -i $key start.sh status.sh stop.sh root@10.133.124.1:/code/fly_LicheeRV/
+scp -i $key -r config root@10.133.124.1:/code/fly_LicheeRV/
 ```
 
 ```sh
 # 板端
 cd /code/fly_LicheeRV
 sh start.sh --check-config     # 先校验配置（新键写错会在这里报错）
-sh start.sh                    # 按 config.yaml 的 run_seconds 跑；0 = 常驻
+sh start.sh                    # 按 config/system.yaml 的 run_seconds 跑；0 = 常驻
 sh status.sh                   # 另一窗口：看进程/温度/最近日志/最近一次记录
 sh stop.sh                     # 停止（勿用 kill -9，会残留 VPSS，需重启板子）
 ```
 
-浏览器预览：`http://10.133.124.1:8081/`（或 `http://licheervnano-857c.local:8081/`）。
+浏览器预览（**只走 USB 直连**）：`http://10.133.124.1:8081/`。
 
 ---
 
@@ -108,7 +108,13 @@ tools/board/            板端运维脚本（随仓库维护，部署到 <root>/
 tests/                  单元测试与仿真（见第 7 节）
 status.sh               一条命令看板端状态（进程/温度/历史/最近记录）
 start.sh / stop.sh      启停：YAML 校验、36MHz 时钟切换、相机锁、温度保护、状态历史
-config.yaml             手动运行配置（每个键上方都有注释）
+config/                 按模块拆分的配置（改这里）
+  ├─ camera.yaml        曝光/增益/黑电平/JPEG 画质/裁剪
+  ├─ track.yaml         内参/光轴补偿/多目标筛选/卡尔曼
+  ├─ uart.yaml          串口
+  ├─ record.yaml        记录与自动重启
+  └─ system.yaml        运行时长/预览/检测/OSD/诊断
+config.yaml             全量合并版（老调试脚本用，不参与默认启动）
 boot/S99flycamera       开机自启脚本（部署到板端 /etc/init.d/）
 build.sh                交叉编译脚本
 CMakeLists.txt          编译配置（源码清单 + 链接参数）
@@ -116,27 +122,26 @@ CMakeLists.txt          编译配置（源码清单 + 链接参数）
 
 ---
 
-## 4. 配置速查（`config.yaml`）
+## 4. 配置速查（`config/` 目录，按模块拆分）
 
-每个键的详细说明都在文件内的注释里，这里只给分组：
+每个模块一个文件，键的详细说明都在文件内的注释里：
 
-| 组 | 键 | 作用 |
+| 文件 | 键 | 作用 |
 |---|---|---|
-| 曝光/增益 | `exposure_mode` `manual_exposure_us` `manual_*_gain_x1024` `auto_*_max` | 手动固定曝光（赛场推荐）或自动 + 上限 |
-| 画质 | `jpeg_quality`(75..90) `black_level_*` | 网页/录像画质与黑电平 |
-| 运行 | `run_seconds`(0=常驻) `web_ip` `display_enable` `record_enable` | 时长、绑定网卡、是否开编码/预览、是否录像 |
-| 检测 | `detect_enable` `detect_stride` `detect_sample_steps`(1..4) | 抽点密度；**80fps 必须用 steps=1** |
-| 网页服务 | http_enable | alse = 不起 HTTP 服务（省 CPU/带宽），**录像与编码不受影响** |
-| 落地退出 | `exit_after_land` | `true` = 一次飞行归档完（落地 + postroll）程序自己退出，不常驻待命；`false` = 常驻等下一次起飞 |
-| 画面叠加 | `osd_enable` `osd_scale`(1..3) | 把电控状态烧进画面左上角（4 行：帧号+STATE+SEQ+年龄 / 陀螺 / 姿态 / 目标角），录像里也看得到 |
-| 标定 | `cam_fx/fy/cx/cy` `optical_*_deg` `cam_invert_*` `target_diameter_m` `target_up_offset_factor` | 像素→角度、光轴补偿、单目测距、瞄准点偏移 |
-| 跟踪 | `track_enable` `sel_*` `kf_*` | 多目标评分、确认/丢失帧数、卡尔曼噪声 |
-| 串口 | `uart_enable` `uart_device` `uart_baud` `uart_rate_hz` `uart_format` `uart_rx_print*` `uart_tx_enable` | **UART1 = `/dev/ttyS1`**（`ttyS0` 是内核 console，不能用）；v2 二进制（出厂）/ ASCII、50Hz、可只收不发 |
-| 记录 | `log_enable` `log_mode` `log_preroll_ms` `log_postroll_ms` `log_max_seconds` | 起飞触发、预录窗口、落地后继续记多久 |
-| 诊断 | `print_enable` `print_boot/isp/target/perf/uart/mcu/log/avi` | 分类打印开关，默认全开 |
+| `config/camera.yaml` | `exposure_mode` `manual_exposure_us` `manual_*_gain_x1024` `auto_*_max` `jpeg_quality` `black_level_*` `cam_crop_width` | 手动固定曝光（赛场推荐）或自动 + 上限；画质、黑电平、画幅裁剪 |
+| `config/track.yaml` | `track_enable` `cam_fx/fy/cx/cy` `optical_*_deg` `cam_invert_*` `target_diameter_m` `target_up_offset_factor` `sel_*` `kf_*` | 内参标定、光轴补偿、单目测距、瞄准点偏移、多目标评分、卡尔曼噪声 |
+| `config/uart.yaml` | `uart_enable` `uart_device` `uart_baud` `uart_rate_hz` `uart_format` `uart_rx_print*` `uart_tx_enable` | **UART1 = `/dev/ttyS1`**（`ttyS0` 是内核 console，不能用）；v2 二进制 / ASCII、50Hz、可只收不发 |
+| `config/record.yaml` | `log_enable` `log_mode` `log_preroll_ms` `video_preroll_ms` `log_postroll_ms` `log_max_seconds` `exit_after_land` `auto_restart*` | 起飞触发、预录窗口、落地后继续记多久、落地退出与自动重启 |
+| `config/system.yaml` | `run_seconds` `display_enable` `http_enable` `detect_*` `osd_*` `print_*` | 时长、USB 网页预览、检测密度、画面叠加、诊断打印 |
 
-`start.sh` 对**未知键或非法值直接报错退出**（`sh start.sh --check-config` 可先自检），
+`start.sh` 对**未知键、跨文件重复键、非法值都直接报错退出**（`sh start.sh --check-config` 可先自检），
 所以脚本与二进制必须一起更新。
+
+> 兼容说明：`config.yaml` 是这 5 个文件自动合并出的全量版本，只给板端老调试脚本
+> （`FLY_CONFIG_FILE=config.yaml`）用，**默认启动不读它**。改参数请改 `config/` 下的文件。
+> 也可用 `FLY_CONFIG_DIR=<目录>` 或 `FLY_CONFIG_FILE=<单文件>` 指定别的配置。
+
+**网页预览只走 USB 直连**（`http://10.133.124.1:8081/`），Wi-Fi 链路与 `web_ip` 参数已移除。
 
 ---
 
