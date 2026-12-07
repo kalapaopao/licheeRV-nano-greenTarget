@@ -26,6 +26,8 @@
 #include <deque>
 #include <string>
 #include <mutex>
+#include <condition_variable>
+#include <chrono>
 #include <thread>
 #include <atomic>
 #include <unistd.h>
@@ -163,6 +165,9 @@ static gt::MonoUs pending_capture_us=0;
 // 编码线程直接送 VENC。缩放和编码在两颗线程里重叠，避免串行拖到 62fps。
 static VIDEO_FRAME_INFO_S pending_scaled{};
 static bool has_pending_scaled=false;
+// 编码线程的等待/唤醒：主循环放好新帧后 signal，编码线程被唤醒再取，
+// 不再 usleep(1000) 空转轮询（原来 80fps 下绝大部分轮询都是白跑）。
+static std::condition_variable pending_cv;
 static double g_last_health_s=-1.0;   // health.csv 1 Hz 限频
 static std::atomic<unsigned long> encoded(0),errors(0);
 static std::atomic<unsigned long> network_sent(0),network_bytes(0),preview_replaced(0);
@@ -388,7 +393,9 @@ static void encoder_worker(const char* preview_dump_prefix){
         }
     };
     while(running){
-        // 从主线程拿"最新一帧"（拿不到就等 1ms），同时取出该帧的帧号/采集时刻
+        // 从主线程拿"最新一帧"，同时取出该帧的帧号/采集时刻。
+        // 用条件变量等待而不是 usleep(1000) 轮询：主循环一放好新帧就 signal，
+        // 编码线程立刻被唤醒，省掉空转的 CPU 时间片（也让出时间给检测）。
         VIDEO_FRAME_INFO_S frame{};
         VIDEO_FRAME_INFO_S scaled_frame{};
         bool got=false;
@@ -396,7 +403,14 @@ static void encoder_worker(const char* preview_dump_prefix){
         uint32_t fid=0;
         gt::MonoUs cap_us=0;
         {
-            std::lock_guard<std::mutex> guard(input_mutex);
+            std::unique_lock<std::mutex> lock(input_mutex);
+            // 等"有新帧"或"要退出"；1 秒超时只是兜底，正常情况下每帧都会被 signal
+            pending_cv.wait_for(lock,std::chrono::seconds(1),[&]{
+                return has_pending || !running.load();
+            });
+            if(!running.load() && !has_pending){
+                break;   // 退出且没有待处理帧
+            }
             if(has_pending){
                 frame=pending;
                 fid=pending_frame_id;
@@ -412,7 +426,6 @@ static void encoder_worker(const char* preview_dump_prefix){
             }
         }
         if(!got){
-            usleep(1000);
             continue;
         }
 
@@ -1401,8 +1414,16 @@ int main(int argc,char** argv){
                             for(int y=y0;y<=y1;++y)Yw[(size_t)y*ystride+xb]=255;
                         }
                     }
-                    // 缓存映射下必须把脏行写回 DRAM，硬件 JPEG 才能看到框
-                    CVI_SYS_IonFlushCache(frame.stVFrame.u64PhyAddr[0],(CVI_VOID*)Yw, frame.stVFrame.u32Stride[0]*H);
+                    // 只刷这个框覆盖的行区间，而不是整帧 921600 字节。
+                    // 安全性：画框只写 Y 平面、只写 [y0,y1] 这几行，其它行一个字节都没动，
+                    // 所以不刷它们也不会丢数据（缓存里其它行本来就是从 DRAM 读来的干净副本）。
+                    // 多目标：这里只画"被选中的那一个"目标框（tgt 是跟踪器输出的唯一目标），
+                    // 所以单次刷新就够；若将来改成画多个候选框，需要把各框的行区间合并后再刷。
+                    const unsigned fy0=(unsigned)y0, fy1=(unsigned)((y1<(int)H)?y1:(int)H-1);
+                    const size_t row_bytes=(size_t)ystride;
+                    const CVI_U64 phy=frame.stVFrame.u64PhyAddr[0]+(CVI_U64)fy0*row_bytes;
+                    CVI_SYS_IonFlushCache(phy,(CVI_VOID*)(Yw+(size_t)fy0*row_bytes),
+                                          (CVI_U32)((fy1-fy0+1)*row_bytes));
                 }
                 // 调试：固定位置画框，用于验证画框+缓存刷新链路（无需真实目标）
                 if(g_draw_test_box && frame.stVFrame.pu8VirAddr[0]){
@@ -1509,9 +1530,16 @@ int main(int argc,char** argv){
                 for(int i=0;i<4;i++){
                     gt::osd::draw_text(Yw,(int)ys,ow,oh,6,4+i*line_h,sc,lines[i]);
                 }
-                // 缓存映射下必须写回，硬件 JPEG 才能看到（与画框同理）
-                CVI_SYS_IonFlushCache(frame.stVFrame.u64PhyAddr[0],(CVI_VOID*)Yw,
-                                      frame.stVFrame.u32Stride[0]*H);
+                // 只刷 OSD 覆盖的行区间（左上角，通常几十行），不刷整帧。
+                // 与画框同理：OSD 只写 Y 平面左上角这块矩形，其它行没动过。
+                {
+                    const unsigned oy0=0;
+                    const unsigned oy1=(unsigned)((2+box_h)<(int)H ? (2+box_h) : (int)H-1);
+                    const size_t row_bytes=(size_t)ys;
+                    const CVI_U64 phy=frame.stVFrame.u64PhyAddr[0]+(CVI_U64)oy0*row_bytes;
+                    CVI_SYS_IonFlushCache(phy,(CVI_VOID*)(Yw+(size_t)oy0*row_bytes),
+                                          (CVI_U32)((oy1-oy0+1)*row_bytes));
+                }
             }
             if(g_encode_on){
                 // 360p：在主循环里先做 VPSS 缩放（与编码线程的 VENC 重叠执行）。
@@ -1546,6 +1574,8 @@ int main(int argc,char** argv){
                 // 编码线程靠这两个字段写视频侧车（AVI 帧号 → 相机帧号）
                 pending_frame_id=timing.frame_id;
                 pending_capture_us=timing.capture_mono_us;
+                // 新帧就绪：唤醒编码线程（原来靠 usleep(1000) 轮询发现）
+                pending_cv.notify_one();
             }else{
                 CVI_VI_ReleaseChnFrame(0,0,&frame);   // 无消费者，直接归还
             }
@@ -1708,6 +1738,9 @@ int main(int argc,char** argv){
     // ======================================================================
     const gt::MonoUs shut_t0=gt::monotonic_us();
     DIAGF(gt::kDiagLog,"SHUTDOWN step=1 encoder_join begin\n");
+    // 编码线程在条件变量上等待新帧，退出前必须唤醒它，否则 join 会白等 1 秒超时
+    { std::lock_guard<std::mutex> lk(input_mutex); }
+    pending_cv.notify_all();
     if(encoder_thread.joinable())encoder_thread.join();
     DIAGF(gt::kDiagLog,"SHUTDOWN step=2 uart_stop begin (+%.0fms)\n",(gt::monotonic_us()-shut_t0)/1000.0);
     g_uart.stop();                       // 串口线程会往 tty 写，必须先停
