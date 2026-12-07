@@ -69,6 +69,10 @@ RECORDING=0
 DISPLAY_ENABLE=true
 # 网页服务（MJPEG 预览/抓图）。关掉可省 CPU，但录像不受影响
 HTTP_ENABLE=true
+# 网页预览限速（fps）：0 = 不限速（跟满采集帧率），>0 = 限制到该值。
+# 浏览器/显示器通常 60Hz，推 80fps 只会让浏览器丢帧、白占 USB 带宽。
+# 采集、检测、编码、录像都不受这个限制影响，只限制「发给浏览器」的帧率。
+PREVIEW_FPS_LIMIT=60
 DETECT_SAMPLE_STEPS=2
 DETECT_STRIDE=1
 DETECT_ENABLE=true
@@ -106,6 +110,9 @@ UART_FORMAT=ascii
 UART_RX_PRINT=true
 UART_RX_PRINT_HZ=10
 # ---- 飞行数据记录（机型 default 与 camera.cpp 一致）----
+# 录像统一开关：record_mode = off | trigger | continuous | avi
+# 由它推导出内部的 LOG_ENABLE / LOG_MODE / RECORDING，用户不用再关心组合。
+RECORD_MODE=trigger
 LOG_ENABLE=false
 LOG_MODE=trigger
 LOG_DIR=
@@ -178,9 +185,10 @@ for cfg in $CONFIG_FILES; do
         jpeg_quality) JPEG_QUALITY=$value;;
         cam_crop_width) CAM_CROP_WIDTH=$value;;
         run_seconds) RUN_SECONDS=$value;;
-        record_enable) RECORD_ENABLE=$value;;
+        record_enable) RECORD_ENABLE=$value;;   # 兼容旧配置：true 等价于 record_mode=avi
         display_enable) DISPLAY_ENABLE=$value;;
         http_enable) HTTP_ENABLE=$value;;
+        preview_fps_limit) PREVIEW_FPS_LIMIT=$value;;
         detect_sample_steps) DETECT_SAMPLE_STEPS=$value;;
         detect_stride) DETECT_STRIDE=$value;;
         detect_enable) DETECT_ENABLE=$value;;
@@ -217,6 +225,7 @@ for cfg in $CONFIG_FILES; do
         uart_tx_enable) UART_TX_ENABLE=$value;;
         log_enable) LOG_ENABLE=$value;;
         log_mode) LOG_MODE=$value;;
+        record_mode) RECORD_MODE=$value;;
         log_dir) LOG_DIR=$value;;
         log_preroll_ms) LOG_PREROLL_MS=$value;;
         video_preroll_ms) VIDEO_PREROLL_MS=$value;;
@@ -251,6 +260,7 @@ case "$EXPOSURE_MODE" in manual|auto) ;; *) config_error 'exposure_mode must be 
 case "$RECORD_ENABLE" in true|false) ;; *) config_error 'record_enable must be true or false';; esac
 case "$DISPLAY_ENABLE" in true|false) ;; *) config_error 'display_enable must be true or false';; esac
 case "$HTTP_ENABLE" in true|false) ;; *) config_error 'http_enable must be true or false';; esac
+validate_integer preview_fps_limit "$PREVIEW_FPS_LIMIT" 0 120
 validate_integer detect_sample_steps "$DETECT_SAMPLE_STEPS" 1 4
 validate_integer detect_stride "$DETECT_STRIDE" 1 10
 case "$DETECT_ENABLE" in true|false) ;; *) config_error 'detect_enable must be true or false';; esac
@@ -288,13 +298,33 @@ validate_integer sel_lost_frames "$SEL_LOST_FRAMES" 1 1000
 validate_integer uart_baud "$UART_BAUD" 1200 4000000
 validate_integer uart_rate_hz "$UART_RATE_HZ" 1 200
 case "$UART_DEVICE" in /dev/*) ;; *) config_error 'uart_device must start with /dev/';; esac
-# 串口开着却没有跟踪链路 = 没有内容可发，直接拒绝，避免联调时白等
-[ "$UART_ENABLE" = "true" ] && [ "$TRACK_ENABLE" != "true" ] && \
-    config_error 'uart_enable requires track_enable=true'
+# 串口开着但跟踪关着：不会发目标角，但收发本身是合法的（只收不发、或纯打印电控帧）。
+# 只提示，不拒绝 —— 之前这里是硬错误，导致"只想看电控数据"必须连跟踪一起开。
+if [ "$UART_ENABLE" = "true" ] && [ "$TRACK_ENABLE" != "true" ]; then
+    echo "CONFIG_WARN: uart_enable=true 但 track_enable=false —— 串口只收/只打印，不会发目标角。" >&2
+fi
 # ---- 飞行数据记录 ----
 case "$UART_TX_ENABLE" in true|false) ;; *) config_error 'uart_tx_enable must be true or false';; esac
 case "$LOG_ENABLE" in true|false) ;; *) config_error 'log_enable must be true or false';; esac
 case "$LOG_MODE" in trigger|continuous) ;; *) config_error 'log_mode must be trigger or continuous';; esac
+
+# ---- record_mode：唯一录像开关，推导出内部的 LOG_ENABLE/LOG_MODE/RECORDING ----
+# off        不录像
+# trigger    起飞才录（依赖电控串口边沿）
+# continuous 开机连续记录，按 log_max_seconds 分段
+# avi        老式连续 AVI 大文件
+case "$RECORD_MODE" in
+    off)        LOG_ENABLE=false; LOG_MODE=trigger;    FORCE_RECORDING=0 ;;
+    trigger)    LOG_ENABLE=true;  LOG_MODE=trigger;    FORCE_RECORDING=0 ;;
+    continuous) LOG_ENABLE=true;  LOG_MODE=continuous; FORCE_RECORDING=0 ;;
+    avi)        LOG_ENABLE=false; LOG_MODE=trigger;    FORCE_RECORDING=1 ;;
+    *) config_error 'record_mode must be off|trigger|continuous|avi' ;;
+esac
+# 兼容旧配置：老 system.yaml 里若还有 record_enable=true，按 avi 处理（并提示迁移）
+if [ "${RECORD_ENABLE:-false}" = 'true' ]; then
+    echo "CONFIG_WARN: record_enable 已废弃，等价于 record_mode=avi。请改用 record.yaml 的 record_mode。" >&2
+    RECORD_MODE=avi; LOG_ENABLE=false; LOG_MODE=trigger; FORCE_RECORDING=1
+fi
 validate_integer log_preroll_ms "$LOG_PREROLL_MS" 0 10000
 validate_integer video_preroll_ms "$VIDEO_PREROLL_MS" 0 10000
 validate_integer log_postroll_ms "$LOG_POSTROLL_MS" 0 10000
@@ -311,7 +341,7 @@ validate_integer auto_restart_max_short "$AUTO_RESTART_MAX_SHORT" 0 100
 validate_integer auto_restart_wait_session_s "$AUTO_RESTART_WAIT_SESSION_S" 0 600
 # trigger 模式靠电控 STATE 边沿触发；没有串口就永远不会有边沿，直接拒绝而不是静默空记
 [ "$LOG_ENABLE" = "true" ] && [ "$LOG_MODE" = "trigger" ] && [ "$UART_ENABLE" != "true" ] && \
-    config_error 'log_mode=trigger requires uart_enable=true (use log_mode=continuous otherwise)'
+    config_error 'record_mode=trigger requires uart_enable=true (use record_mode=continuous to record without the MCU link)'
 if [ -n "$LOG_DIR" ]; then
     case "$LOG_DIR" in /*) ;; *) config_error 'log_dir must be an absolute path';; esac
 fi
@@ -341,7 +371,7 @@ validate_integer cam_crop_width "$CAM_CROP_WIDTH" 0 1280
 
 DURATION=${1:-$RUN_SECONDS}
 if [ "$DURATION" = '--check-config' ]; then
-    echo "CONFIG_OK path=$CONFIG exposure_mode=$EXPOSURE_MODE manual_exp_us=$MANUAL_EXP_US gains=$MANUAL_AGAIN,$MANUAL_DGAIN,$MANUAL_ISPGAIN auto_limits=$AUTO_EXP_MAX_US,$AUTO_AGAIN_MAX,$AUTO_DGAIN_MAX,$AUTO_ISPGAIN_MAX blc=$BLC_MODE:$BLC_R,$BLC_GR,$BLC_GB,$BLC_B jpeg=$JPEG_QUALITY run_seconds=$RUN_SECONDS record_enable=$RECORD_ENABLE display_enable=$DISPLAY_ENABLE"
+    echo "CONFIG_OK path=$CONFIG exposure_mode=$EXPOSURE_MODE manual_exp_us=$MANUAL_EXP_US gains=$MANUAL_AGAIN,$MANUAL_DGAIN,$MANUAL_ISPGAIN auto_limits=$AUTO_EXP_MAX_US,$AUTO_AGAIN_MAX,$AUTO_DGAIN_MAX,$AUTO_ISPGAIN_MAX blc=$BLC_MODE:$BLC_R,$BLC_GR,$BLC_GB,$BLC_B jpeg=$JPEG_QUALITY run_seconds=$RUN_SECONDS record_mode=$RECORD_MODE display_enable=$DISPLAY_ENABLE"
 echo "CONFIG_TRACK track=$TRACK_ENABLE calib=$CAM_FX,$CAM_FY,$CAM_CX,$CAM_CY optical=$OPTICAL_YAW_DEG,$OPTICAL_PITCH_DEG invert=$CAM_INVERT_YAW,$CAM_INVERT_PITCH dia=$TARGET_DIAMETER_M aimup=$TARGET_UP_OFFSET_FACTOR sel=w$SEL_CONF_WEIGHT,a$SEL_MAX_ASPECT,c$SEL_CONFIRM_FRAMES,l$SEL_LOST_FRAMES,n$SEL_MAX_CANDIDATES kf=q$KF_PROCESS_NOISE,r$KF_MEASURE_NOISE uart=$UART_ENABLE,$UART_DEVICE@$UART_BAUD,$UART_RATE_HZ,fmt=$UART_FORMAT,rx=$UART_RX_PRINT@$UART_RX_PRINT_HZ,tx=$UART_TX_ENABLE osd=$OSD_ENABLE@x$OSD_SCALE"
 echo "CONFIG_LOG enable=$LOG_ENABLE mode=$LOG_MODE dir=${LOG_DIR:-<root>/logs} preroll=$LOG_PREROLL_MS video_preroll=$VIDEO_PREROLL_MS postroll=$LOG_POSTROLL_MS max=$LOG_MAX_SECONDS"
 echo "CONFIG_DIAG state_dir=${STATE_DIR:-<root>/state} print=$PRINT_ENABLE boot=$PRINT_BOOT isp=$PRINT_ISP target=$PRINT_TARGET perf=$PRINT_PERF uart=$PRINT_UART mcu=$PRINT_MCU log=$PRINT_LOG avi=$PRINT_AVI"
@@ -351,7 +381,8 @@ if [ "$DURATION" = '--recoding' ] || [ "$DURATION" = '--recording' ]; then
     RECORDING=1
     DURATION=${2:-$RUN_SECONDS}
 fi
-if [ "$RECORD_ENABLE" = 'true' ]; then
+# record_mode 推导出的 AVI 开关（avi 模式才走 camera 内部连续录像）
+if [ "${FORCE_RECORDING:-0}" = '1' ]; then
     RECORDING=1
 fi
 [ "$DURATION" -eq 0 ] || validate_integer duration "$DURATION" 20 300
@@ -373,7 +404,7 @@ export RECORD80_BLC_GB="$BLC_GB"
 export RECORD80_BLC_B="$BLC_B"
 export RECORD80_JPEG_QUALITY="$JPEG_QUALITY"
 export CAM_CROP_WIDTH="$CAM_CROP_WIDTH"
-echo "RUN_CONFIG mode=$EXPOSURE_MODE exposure_us=$MANUAL_EXP_US gain=$MANUAL_AGAIN,$MANUAL_DGAIN,$MANUAL_ISPGAIN blc=$BLC_MODE jpeg=$JPEG_QUALITY crop_w=$CAM_CROP_WIDTH duration=$DURATION recording=$RECORDING record_enable=$RECORD_ENABLE display_enable=$DISPLAY_ENABLE http_enable=$HTTP_ENABLE"
+echo "RUN_CONFIG mode=$EXPOSURE_MODE exposure_us=$MANUAL_EXP_US gain=$MANUAL_AGAIN,$MANUAL_DGAIN,$MANUAL_ISPGAIN blc=$BLC_MODE jpeg=$JPEG_QUALITY crop_w=$CAM_CROP_WIDTH duration=$DURATION record_mode=$RECORD_MODE recording=$RECORDING display_enable=$DISPLAY_ENABLE http_enable=$HTTP_ENABLE"
 REG=0x030028c4
 ORIG=0x00200001
 TARGET=0x00210001
@@ -447,6 +478,7 @@ export WEB_IP_BIND=auto
 WEB_IP=10.133.124.1
 export DISPLAY_ENABLE="$DISPLAY_ENABLE"
 export HTTP_ENABLE="$HTTP_ENABLE"
+export PREVIEW_FPS_LIMIT="$PREVIEW_FPS_LIMIT"
 export DETECT_SAMPLE_STEPS="$DETECT_SAMPLE_STEPS"
 export DETECT_STRIDE="$DETECT_STRIDE"
 export DETECT_ENABLE="$DETECT_ENABLE"
@@ -627,12 +659,20 @@ CHANGED=1
 devmem "$REG" 32 "$TARGET"
 [ "$(clock)" = "$TARGET" ] || { echo CLOCK_SWITCH_FAILED; exit 5; }
 echo "CAMERA_RUNNING fps_target=80 exposure_mode=$EXPOSURE_MODE manual_exposure_us=$MANUAL_EXP_US jpeg_quality=$JPEG_QUALITY duration=${DURATION}s"
-# 这里只说「武装/关闭」，不要说「正在录」：真正开录要等电控的起飞边沿（log_mode: trigger）
-if [ "$RECORDING" -eq 1 ]; then
-    echo "RECORDING_ARMED output_dir=$RECORD_DIR format=AVI/MJPEG (等待起飞触发才写文件)"
-else
-    echo "RECORDING_OFF (record_enable=false)"
-fi
+# 这里只说「武装/关闭」，不要说「正在录」：trigger 模式下真正开录要等电控起飞边沿
+# 注意：RECORD_DIR 只在 avi 模式（RECORDING=1）时才定义，其余模式用 ${VAR:-默认} 兜底，
+# 否则 set -u 会在这里直接退出（实测踩过：日志打到这行就 rc=1 死掉）。
+_OUT_DIR=${RECORD_DIR:-${LOG_DIR:-$ROOT/logs}}
+case "$RECORD_MODE" in
+    trigger)
+        echo "RECORDING_ARMED mode=trigger output_dir=$_OUT_DIR (等待起飞边沿才写文件，预录 ${LOG_PREROLL_MS}ms 在内存)" ;;
+    continuous)
+        echo "RECORDING_ARMED mode=continuous output_dir=$_OUT_DIR (开机即录，每 ${LOG_MAX_SECONDS}s 切一段)" ;;
+    avi)
+        echo "RECORDING_ARMED mode=avi output_dir=$_OUT_DIR (连续 AVI 单文件)" ;;
+    *)
+        echo "RECORDING_OFF (record_mode=$RECORD_MODE)" ;;
+esac
 if [ "$HTTP_ENABLE" = "true" ] && [ "$DISPLAY_ENABLE" = "true" ]; then
     echo "WEB_READY http://$WEB_IP:8081/"
 else
