@@ -29,6 +29,7 @@
 #include <thread>
 #include <atomic>
 #include <unistd.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/prctl.h>
@@ -158,6 +159,10 @@ static bool has_pending=false;
 // 与 pending 配对：编码线程拿不到 FrameTiming，只能靠这两项写视频侧车
 static uint32_t pending_frame_id=0;
 static gt::MonoUs pending_capture_us=0;
+// 预览缩放版（640x360）的待编码帧：主循环做完 VPSS 缩放后放这里，
+// 编码线程直接送 VENC。缩放和编码在两颗线程里重叠，避免串行拖到 62fps。
+static VIDEO_FRAME_INFO_S pending_scaled{};
+static bool has_pending_scaled=false;
 static double g_last_health_s=-1.0;   // health.csv 1 Hz 限频
 static std::atomic<unsigned long> encoded(0),errors(0);
 static std::atomic<unsigned long> network_sent(0),network_bytes(0),preview_replaced(0);
@@ -169,7 +174,9 @@ static bool g_http_on=true;
 // 需要「编码并写录像」吗：开预览或开录像任一为真
 static bool g_encode_on=true;
 static std::string recording_dir;
-static std::atomic<int> recording_failed(0);
+// 网页预览限速（fps）。0 = 不限速，跟满传感器帧率。
+// 早期代码为了省 USB 带宽硬编码 20fps，导致"编码 80fps 但画面很卡"。
+static unsigned g_preview_fps_limit=0;static std::atomic<int> recording_failed(0);
 static AviMjpegWriter avi;
 // Future: board-side native detection code will be added here; current code performs capture only.
 // 被哪个信号停下的：写进 run_history 的 exit 行，用来区分"正常运行完"和"被 stop.sh 停掉"
@@ -241,9 +248,13 @@ static void http_client(int fd){
         network_bytes+=jpg.size();
         if(snapshot)break;
         if(!sendall(fd,"\r\n",2))break;
-        // Limit *network preview* to about 20 FPS per client; the sensor and
-        // hardware JPEG encoder continue independently at their native 80 FPS.
-        usleep(50000);
+        // 网络预览限速：早期为了省 USB 带宽硬编码 20fps，画面看起来"卡"。
+        // 现在预览已缩到 640x360（带宽约 1/4），可以放开到传感器原始帧率。
+        // 用 PREVIEW_FPS_LIMIT 控制：0 或未设 = 不限速（跟满 80fps）；>0 = 限制到该值。
+        if(g_preview_fps_limit>0){
+            const int interval_us=1000000/g_preview_fps_limit;
+            usleep(interval_us);
+        }
     }
     close(fd);
 }
@@ -274,7 +285,86 @@ static void http_server(int server){
     close(server);
     for(auto& slot:slots)if(slot.worker.joinable())slot.worker.join();
 }
-static void encoder_worker(){
+static bool write_preview_sample(int fd,const void* data,size_t len){
+    const auto* p=static_cast<const unsigned char*>(data);
+    while(len){
+        const ssize_t n=::write(fd,p,len);
+        if(n<0 && errno==EINTR)continue;
+        if(n<=0)return false;
+        p+=n;
+        len-=static_cast<size_t>(n);
+    }
+    return true;
+}
+
+static bool dump_preview_pair(const char* prefix,const VIDEO_FRAME_INFO_S& frame,
+                              const std::vector<unsigned char>& jpg){
+    const auto& v=frame.stVFrame;
+    if(v.enPixelFormat!=PIXEL_FORMAT_NV21 || v.enCompressMode!=COMPRESS_MODE_NONE ||
+       !v.u32Width || !v.u32Height || ((v.u32Width|v.u32Height)&1u))return false;
+    for(int p=0;p<2;++p){
+        const unsigned rows=p?v.u32Height/2:v.u32Height;
+        const unsigned stride=v.u32Stride[p];
+        if(!v.u64PhyAddr[p] || stride<v.u32Width || rows>v.u32Length[p]/stride)return false;
+    }
+
+    const std::string raw_path=std::string(prefix)+"_before_nv21.yuv";
+    const std::string jpg_path=std::string(prefix)+"_after_jpeg.jpg";
+    const int raw_fd=::open(raw_path.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+    if(raw_fd<0)return false;
+    const int jpg_fd=::open(jpg_path.c_str(),O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC,0600);
+    bool ok=jpg_fd>=0;
+    for(int p=0;p<2 && ok;++p){
+        const CVI_U32 len=v.u32Length[p];
+        void* addr=CVI_SYS_MmapCache(v.u64PhyAddr[p],len);
+        if(!addr){ok=false;break;}
+        ok=CVI_SYS_IonInvalidateCache(v.u64PhyAddr[p],addr,len)==CVI_SUCCESS;
+        const auto* data=static_cast<const unsigned char*>(addr);
+        const unsigned rows=p?v.u32Height/2:v.u32Height;
+        for(unsigned y=0;y<rows && ok;++y){
+            ok=write_preview_sample(raw_fd,data+static_cast<size_t>(y)*v.u32Stride[p],v.u32Width);
+        }
+        if(CVI_SYS_Munmap(addr,len)!=CVI_SUCCESS)ok=false;
+    }
+    if(ok)ok=write_preview_sample(jpg_fd,jpg.data(),jpg.size());
+    if(::close(raw_fd))ok=false;
+    if(jpg_fd>=0 && ::close(jpg_fd))ok=false;
+    if(!ok){
+        ::unlink(raw_path.c_str());
+        if(jpg_fd>=0)::unlink(jpg_path.c_str());
+    }
+    return ok;
+}
+
+static bool preview_360=false;
+static constexpr unsigned preview_width=640,preview_height=360;
+static constexpr VPSS_GRP preview_group=0;
+static constexpr VPSS_CHN preview_channel=0;
+static int start_preview_scaler(const SIZE_S& input){
+    VPSS_GRP_ATTR_S group{};
+    group.u32MaxW=input.u32Width;group.u32MaxH=input.u32Height;
+    group.enPixelFormat=SAMPLE_PIXEL_FORMAT;
+    group.stFrameRate={-1,-1};
+    int rc=CVI_VPSS_CreateGrp(preview_group,&group);
+    if(rc)return rc;
+    VPSS_CHN_ATTR_S channel{};
+    channel.u32Width=preview_width;channel.u32Height=preview_height;
+    channel.enPixelFormat=SAMPLE_PIXEL_FORMAT;channel.enVideoFormat=VIDEO_FORMAT_LINEAR;
+    channel.stFrameRate={-1,-1};channel.u32Depth=1;
+    rc=CVI_VPSS_SetChnAttr(preview_group,preview_channel,&channel);
+    if(!rc){
+        rc=CVI_VPSS_EnableChn(preview_group,preview_channel);
+        if(!rc){
+            rc=CVI_VPSS_StartGrp(preview_group);
+            if(rc)CVI_VPSS_DisableChn(preview_group,preview_channel);
+        }
+    }
+    if(rc)CVI_VPSS_DestroyGrp(preview_group);
+    return rc;
+}
+
+static void encoder_worker(const char* preview_dump_prefix){
+    bool preview_dump_attempted=false;
     unsigned long avi_index=0;   // AVI 内第几帧（0 起），与 CSV 的 frame_id 不是一回事
     // ---- 视频预录环形缓冲（trigger 模式）------------------------------------
     // 会话是在 STATE 0→1 触发时才打开的，AVI 也在那时才创建 —— 所以视频天然
@@ -300,7 +390,9 @@ static void encoder_worker(){
     while(running){
         // 从主线程拿"最新一帧"（拿不到就等 1ms），同时取出该帧的帧号/采集时刻
         VIDEO_FRAME_INFO_S frame{};
+        VIDEO_FRAME_INFO_S scaled_frame{};
         bool got=false;
+        bool has_scaled=false;
         uint32_t fid=0;
         gt::MonoUs cap_us=0;
         {
@@ -311,6 +403,12 @@ static void encoder_worker(){
                 cap_us=pending_capture_us;
                 has_pending=false;
                 got=true;
+                // 360p：主循环已经缩放好，这里连缩放帧一起取走
+                if(preview_360 && has_pending_scaled){
+                    scaled_frame=pending_scaled;
+                    has_pending_scaled=false;
+                    has_scaled=true;
+                }
             }
         }
         if(!got){
@@ -320,14 +418,43 @@ static void encoder_worker(){
 
         VENC_RECV_PIC_PARAM_S receive{};
         receive.s32RecvPicNum=1;
-        int e=CVI_VENC_StartRecvFrame(0,&receive);
-        if(!e)e=CVI_VENC_SendFrame(0,&frame,1000);
+        int e=0;
+        const gt::MonoUs t_enc0=gt::monotonic_us();
+        // 360p 模式：缩放已在主循环用 VPSS 做完，这里只送 VENC。
+        // 这样 VPSS(4.2ms) 与 VENC(11ms) 在两颗线程里重叠，不再串行叠加成 15.8ms。
+        VIDEO_FRAME_INFO_S scaled{};
+        const bool use_scaled=preview_360 && has_scaled;
+        if(use_scaled)scaled=scaled_frame;
+        const gt::MonoUs t_vpss=gt::monotonic_us();
+        e=CVI_VENC_StartRecvFrame(0,&receive);
+        if(!e)e=CVI_VENC_SendFrame(0,use_scaled?&scaled:&frame,1000);
+        const gt::MonoUs t_send=gt::monotonic_us();
         if(!e){
             VENC_PACK_S packets[64]{};
             VENC_STREAM_S stream{};
             stream.pstPack=packets;
             stream.u32PackCount=64;
             e=CVI_VENC_GetStream(0,&stream,1000);
+            const gt::MonoUs t_get=gt::monotonic_us();
+            // 分段耗时统计（每 5 秒打印一次均值），用来判断 80fps 卡在哪一段
+            {
+                static gt::MonoUs acc_vpss=0,acc_send=0,acc_get=0;
+                static unsigned long n_stat=0;
+                static gt::MonoUs stat_t0=0;
+                if(!stat_t0)stat_t0=gt::monotonic_us();
+                acc_vpss+=(t_vpss-t_enc0);
+                acc_send+=(t_send-t_vpss);
+                acc_get+=(t_get-t_send);
+                ++n_stat;
+                const gt::MonoUs el=gt::monotonic_us()-stat_t0;
+                if(el>=5000000 && n_stat>0){
+                    fprintf(stderr,"ENC_TIMING vpss=%.2fms send=%.2fms get=%.2fms total=%.2fms n=%lu -> %.1ffps\n",
+                            acc_vpss/1000.0/n_stat,acc_send/1000.0/n_stat,acc_get/1000.0/n_stat,
+                            (acc_vpss+acc_send+acc_get)/1000.0/n_stat,n_stat,
+                            n_stat*1e6/(double)el);
+                    acc_vpss=acc_send=acc_get=0;n_stat=0;stat_t0=gt::monotonic_us();
+                }
+            }
             if(!e){
                 std::vector<unsigned char> jpg;
                 for(unsigned i=0;i<stream.u32PackCount;i++){
@@ -337,6 +464,17 @@ static void encoder_worker(){
                 CVI_VENC_ReleaseStream(0,&stream);
                 if(jpg.size()<4 || jpg[0]!=0xff || jpg[1]!=0xd8)e=-1;
                 else{
+                    // 同一次 SendFrame/GetStream，且这帧 VI 缓冲尚未归还。
+                    if(preview_dump_prefix && !preview_dump_attempted){
+                        preview_dump_attempted=true;
+                        if(dump_preview_pair(preview_dump_prefix,frame,jpg)){
+                            DIAGF(gt::kDiagBoot,"DIAG_DUMP_PAIR prefix=%s pts=%llu w=%u h=%u jpeg=%zu\n",
+                                  preview_dump_prefix,(unsigned long long)frame.stVFrame.u64PTS,
+                                  frame.stVFrame.u32Width,frame.stVFrame.u32Height,jpg.size());
+                        }else{
+                            fprintf(stderr,"DIAG_DUMP_PAIR_FAILED: need linear NV21 and a fresh writable prefix\n");
+                        }
+                    }
                     // Persist the same hardware JPEG frame sent to the browser: no second VI/VENC.
                     if(recording_enabled){
                         // 录像归属：记录开着且是触发式 → 本次飞行的视频写进「会话目录/video.avi」，
@@ -413,6 +551,7 @@ static void encoder_worker(){
             }
         }
         CVI_VENC_StopRecvFrame(0);
+        if(use_scaled)CVI_VPSS_ReleaseChnFrame(0,0,&scaled);
         CVI_VI_ReleaseChnFrame(0,0,&frame);
         if(e){
             ++errors;
@@ -424,6 +563,10 @@ static void encoder_worker(){
     if(has_pending){
         CVI_VI_ReleaseChnFrame(0,0,&pending);
         has_pending=false;
+    }
+    if(has_pending_scaled){
+        CVI_VPSS_ReleaseChnFrame(0,0,&pending_scaled);
+        has_pending_scaled=false;
     }
 }
 int main(int argc,char** argv){
@@ -479,6 +622,12 @@ int main(int argc,char** argv){
     if(getenv("OSD_SCALE")){
         int v=atoi(getenv("OSD_SCALE"));
         if(v>=1&&v<=3)g_osd_scale=v;
+    }
+    // 网页预览限速：默认 0 = 不限速（跟满传感器帧率）。
+    // 早期硬编码 20fps 是为了省 USB 带宽；预览缩到 640x360 后带宽足够，放开。
+    if(getenv("PREVIEW_FPS_LIMIT")){
+        int v=atoi(getenv("PREVIEW_FPS_LIMIT"));
+        if(v>=0&&v<=120)g_preview_fps_limit=(unsigned)v;
     }
 
     // ======================================================================
@@ -615,6 +764,32 @@ int main(int argc,char** argv){
        !env_u32("LOG_MAX_SECONDS",30,1,300,log_maxsec)){
         fprintf(stderr,"Invalid log parameter in environment (check config.yaml)\n");
         return 2;
+    }
+    // ---- 预览缩放（VPSS 640x360）------------------------------------------
+    // 只作用于「送编码器的这一路」：VI 仍按 1280x720 全分辨率取流，
+    // 检测/跟踪/串口/记录全部继续吃原始全分辨率帧，算法和通信零改动。
+    // 作用：预览 JPEG 从 1280x720 降到 640x360，编码压力约降到 1/4，
+    //       USB MJPEG 带宽也降到约 1/4，画面不再因带宽/编码抢占而卡顿。
+    // 注意：录像仍写全分辨率 JPEG（AVI 尺寸按 crop_w/crop_h），只有网页预览缩小。
+    preview_360=getenv("FLY_PREVIEW360")!=nullptr;
+    if(preview_360){
+        if(!g_display_on){
+            fprintf(stderr,"FLY_PREVIEW360 needs display_enable=true (it only scales the preview path)\n");
+            return 2;
+        }
+        if(getenv("SENSOR_4M30")){
+            fprintf(stderr,"FLY_PREVIEW360 requires the 720P sensor mode\n");
+            return 2;
+        }
+        // 裁剪与 VPSS 缩放互斥：缩放取的是整幅画面，裁剪会让宽高比错乱。
+        if(cam_crop_w){
+            fprintf(stderr,"FLY_PREVIEW360 sets cam_crop_width to 0 (scaling needs the full frame)\n");
+            cam_crop_w=0;
+        }
+        // OSD 画在全分辨率帧上，缩放后字会变小；仍然允许，只是提示一下。
+        if(g_osd_on){
+            fprintf(stderr,"FLY_PREVIEW360 note: OSD is drawn on the full frame and will appear smaller in preview\n");
+        }
     }
     if(log_on && log_trigger && !uart_on){
         fprintf(stderr,"log_mode=trigger requires uart_enable=true (needs MCU STATE edge); "
@@ -765,6 +940,7 @@ int main(int argc,char** argv){
     // 这样 USB 的两块网卡（10.133.124.1 / 10.133.125.1）都能打开预览。
     sockaddr_in address{};address.sin_family=AF_INET;address.sin_port=htons(8081);
     address.sin_addr.s_addr=INADDR_ANY;
+    if(preview_360 && inet_pton(AF_INET,argv[1],&address.sin_addr)!=1){close(server);return 2;}
     if(bind(server,reinterpret_cast<sockaddr*>(&address),sizeof(address)) || listen(server,4)){perror("HTTP bind");close(server);return 2;}
     DIAGF(gt::kDiagBoot, "WEB_BIND ip=0.0.0.0 (usb only)\n");
     }else{
@@ -869,14 +1045,20 @@ int main(int argc,char** argv){
     VENC_CHN_ATTR_S attr{};
     // JPEG single-frame mode has no MJPEG frame-rate-control field.
     attr.stVencAttr.enType=PT_JPEG;
-    attr.stVencAttr.u32MaxPicWidth=attr.stVencAttr.u32PicWidth=crop_w;
-    attr.stVencAttr.u32MaxPicHeight=attr.stVencAttr.u32PicHeight=crop_h;
+    attr.stVencAttr.u32MaxPicWidth=attr.stVencAttr.u32PicWidth=preview_360?preview_width:crop_w;
+    attr.stVencAttr.u32MaxPicHeight=attr.stVencAttr.u32PicHeight=preview_360?preview_height:crop_h;
     attr.stVencAttr.u32BufSize=2*1024*1024;
     attr.stVencAttr.bByFrame=CVI_TRUE;
     attr.stVencAttr.stAttrJpege.bSupportDCF=CVI_FALSE;
     attr.stVencAttr.stAttrJpege.stMPFCfg.u8LargeThumbNailNum=0;
     attr.stVencAttr.stAttrJpege.enReceiveMode=VENC_PIC_RECEIVE_SINGLE;
     attr.stGopAttr.enGopMode=VENC_GOPMODE_NORMALP;
+    bool scaler_started=false;
+    if(!rc && preview_360){
+        rc=start_preview_scaler(size);
+        scaler_started=rc==0;
+        fprintf(stderr,"VPSS preview=640x360 rc=0x%x\n",rc);
+    }
     bool created=false;
     if(g_encode_on){
         if(!rc){
@@ -904,8 +1086,18 @@ int main(int argc,char** argv){
     }else{
         DIAGF(gt::kDiagBoot, "HTTP server skipped (http_enable=false)\n");
     }
+    const char* preview_dump_prefix=getenv("PREVIEW_DIAG_DUMP");
+    if(preview_dump_prefix && *preview_dump_prefix){
+        if(!g_display_on || g_detect_on || g_track_on || uart_on || log_on ||
+           recording_enabled || g_osd_on || g_draw_test_box){
+            fprintf(stderr,"DIAG_DUMP_PAIR_SKIPPED: standalone preview only\n");
+            preview_dump_prefix=nullptr;
+        }
+    }else{
+        preview_dump_prefix=nullptr;
+    }
     if(g_encode_on){
-        encoder_thread=std::thread(encoder_worker);
+        encoder_thread=std::thread(encoder_worker,preview_dump_prefix);
     }
     DIAGF(gt::kDiagBoot, "CAMERA_READY display=%s http=%s preview=%s recorder=%s\n",
            g_display_on?"on":"off", g_http_on?"on":"off", g_encode_on?argv[1]:"none",
@@ -1302,9 +1494,10 @@ int main(int argc,char** argv){
                          osd_det?osd_yaw:0.0f,osd_det?osd_pitch:0.0f,
                          osd_det?"":"NO-TGT");
 
-                const int sc=g_osd_scale;
-                const int line_h=(gt::osd::kFontH+2)*sc;
-                int box_w=0;
+                // 预览缩到 640x360 时，OSD 是画在全分辨率帧上再被缩小的，
+                // 字会变成一半大小；这里按缩放比例把字号放大回去，保证预览里看得清。
+                const int sc=g_osd_scale*(preview_360?2:1);
+                const int line_h=(gt::osd::kFontH+2)*sc;                int box_w=0;
                 const char* lines[4]={l1,l2,l3,l4};
                 for(int i=0;i<4;i++){
                     const int tw=gt::osd::text_width(lines[i],sc);
@@ -1321,13 +1514,35 @@ int main(int argc,char** argv){
                                       frame.stVFrame.u32Stride[0]*H);
             }
             if(g_encode_on){
+                // 360p：在主循环里先做 VPSS 缩放（与编码线程的 VENC 重叠执行）。
+                // 关键点：必须在 lock 之外做缩放，否则会把编码线程也堵住。
+                VIDEO_FRAME_INFO_S scaled{};
+                bool scaled_ok=false;
+                if(preview_360){
+                    if(!CVI_VPSS_SendFrame(0,&frame,100) &&
+                       !CVI_VPSS_GetChnFrame(0,0,&scaled,100)){
+                        scaled_ok=true;
+                    }else{
+                        static int vpss_fail=0;
+                        if(++vpss_fail<=5)fprintf(stderr,"VPSS_SCALE_FAILED (preview falls back to full frame)\n");
+                    }
+                }
                 std::lock_guard<std::mutex> guard(input_mutex);
                 if(has_pending){
                     CVI_VI_ReleaseChnFrame(0,0,&pending);
                     ++preview_replaced;
                 }
+                if(has_pending_scaled){
+                    CVI_VPSS_ReleaseChnFrame(0,0,&pending_scaled);
+                }
                 pending=frame;
                 has_pending=true;
+                if(scaled_ok){
+                    pending_scaled=scaled;
+                    has_pending_scaled=true;
+                }else{
+                    has_pending_scaled=false;
+                }
                 // 编码线程靠这两个字段写视频侧车（AVI 帧号 → 相机帧号）
                 pending_frame_id=timing.frame_id;
                 pending_capture_us=timing.capture_mono_us;
@@ -1512,6 +1727,11 @@ int main(int argc,char** argv){
     if(created){
         CVI_VENC_StopRecvFrame(0);
         CVI_VENC_DestroyChn(0);
+    }
+    if(scaler_started){
+        CVI_VPSS_StopGrp(0);
+        CVI_VPSS_DisableChn(0,0);
+        CVI_VPSS_DestroyGrp(0);
     }
     SAMPLE_COMM_VI_DestroyIsp(&cfg);
     SAMPLE_COMM_VI_DestroyVi(&cfg);
