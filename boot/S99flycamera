@@ -1,30 +1,72 @@
 #!/bin/sh
-# S99flycamera - 开机自启 fly_LicheeRV 相机
-# 工程目录：/code/fly_LicheeRV
-# 预览只走 USB 直连（http://10.133.124.1:8081/），不再等待 Wi-Fi。
-
+# S99flycamera - 开机自启 fly_LicheeRV 相机预览
+#
+# 日志语义（2026-12 修正）：
+#   旧版只打 "started"，那只是「脚本被调用了」，不代表预览真的起来了。
+#   实际踩过：开机日志写着 started，但进程早就退出、8081 也没监听，
+#   事后完全看不出当时到底成功没有。
+#   现在分成三个明确的阶段：
+#     BOOT_START_ATTEMPT   已尝试启动（脚本被调用）
+#     BOOT_START_LAUNCHED  守护进程已 fork 出去（还没验证相机）
+#     BOOT_PREVIEW_READY   预览真的就绪（进程活着 + 8081 在监听）
+#     BOOT_START_FAILED    启动失败（附原因）
 ROOT=/code/fly_LicheeRV
 CONF_DIR="$ROOT/config"
 LOG=/tmp/fly_boot.log
+PORT=8081
+
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"; }
+
+# 等预览就绪：进程活着 + 端口在监听，最长等 25 秒
+wait_ready() {
+    i=0
+    while [ "$i" -lt 25 ]; do
+        alive=0
+        for p in $(pidof camera 2>/dev/null || :); do
+            if [ -r "/proc/$p/exe" ] && [ "$(readlink "/proc/$p/exe" 2>/dev/null)" = "$ROOT/camera" ]; then
+                alive=1
+                break
+            fi
+        done
+        listening=0
+        if netstat -tln 2>/dev/null | grep -q ":$PORT "; then listening=1; fi
+        if [ "$alive" = 1 ] && [ "$listening" = 1 ]; then
+            log "BOOT_PREVIEW_READY pid=$p port=$PORT"
+            return 0
+        fi
+        sleep 1
+        i=$((i+1))
+    done
+    # 超时：把当时的实况记下来，方便事后判断卡在哪一步
+    log "BOOT_START_FAILED reason=timeout_${i}s alive=$alive listening=$listening"
+    return 1
+}
 
 start() {
+    log "BOOT_START_ATTEMPT"
     if [ ! -x "$ROOT/camera" ]; then
-        echo "S99flycamera: missing $ROOT/camera" >> "$LOG"
+        log "BOOT_START_FAILED reason=missing_binary $ROOT/camera"
         return 3
     fi
     if [ ! -d "$CONF_DIR" ]; then
-        echo "S99flycamera: missing config dir $CONF_DIR" >> "$LOG"
+        log "BOOT_START_FAILED reason=missing_config $CONF_DIR"
         return 3
     fi
 
-    cd "$ROOT" || return 3
+    cd "$ROOT" || { log "BOOT_START_FAILED reason=cd_failed"; return 3; }
+    # 守护脚本自己会用 flock 判断能否启动，这里不需要预先探锁。
     sh "$ROOT/start.sh" >> "$LOG" 2>&1 &
-    echo "S99flycamera: started (usb 10.133.124.1)" >> "$LOG"
+    sup=$!
+    log "BOOT_START_LAUNCHED supervisor=$sup"
+
+    # 守护脚本若因为「已有实例在跑」而退出，wait 会立刻返回；
+    # 这时不代表失败，先看是否已经有别的实例在服务。
+    wait_ready
 }
 
 stop() {
     sh "$ROOT/stop.sh" >> "$LOG" 2>&1
-    echo "S99flycamera: stopped" >> "$LOG"
+    log "BOOT_STOPPED"
 }
 
 case "$1" in

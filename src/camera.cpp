@@ -513,8 +513,14 @@ static void encoder_worker(const char* preview_dump_prefix){
                             avi_owner.clear();
                             avi_index=0;
                         }else if(!avi.is_open() && (!g_log.running() || !g_log.trigger_mode())){
-                            // 没开记录、或连续记录模式：保持全程一个文件
-                            if(!avi.open_named(recording_dir,"")){
+                            // 没开记录、或连续记录模式：保持全程一个文件。
+                            // ⚠️ 触发模式（trigger_mode=true）下，未触发时 g_log.running()=false，
+                            // 上面这个条件会成立，于是「还没起飞就开始写连续 AVI」——
+                            // 这违背触发模式的初衷（平时不写卡）。所以这里必须排除：
+                            // 只要记录器处于 trigger 模式，就只在会话内写 video.avi，绝不写连续文件。
+                            if(g_log.trigger_mode()){
+                                // 触发模式：静默等待起飞边沿，不打开任何文件
+                            }else if(!avi.open_named(recording_dir,"")){
                                 recording_failed=1; running=0;
                             }
                         }

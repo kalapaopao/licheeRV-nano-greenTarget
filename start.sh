@@ -315,8 +315,8 @@ case "$LOG_MODE" in trigger|continuous) ;; *) config_error 'log_mode must be tri
 # avi        老式连续 AVI 大文件
 case "$RECORD_MODE" in
     off)        LOG_ENABLE=false; LOG_MODE=trigger;    FORCE_RECORDING=0 ;;
-    trigger)    LOG_ENABLE=true;  LOG_MODE=trigger;    FORCE_RECORDING=0 ;;
-    continuous) LOG_ENABLE=true;  LOG_MODE=continuous; FORCE_RECORDING=0 ;;
+    trigger)    LOG_ENABLE=true;  LOG_MODE=trigger;    FORCE_RECORDING=1 ;;
+    continuous) LOG_ENABLE=true;  LOG_MODE=continuous; FORCE_RECORDING=1 ;;
     avi)        LOG_ENABLE=false; LOG_MODE=trigger;    FORCE_RECORDING=1 ;;
     *) config_error 'record_mode must be off|trigger|continuous|avi' ;;
 esac
@@ -409,11 +409,25 @@ REG=0x030028c4
 ORIG=0x00200001
 TARGET=0x00210001
 LOCK=/code/fly_LicheeRV/.camera.lock
+# ---- 进程互斥：用 flock 独占锁，而不是靠旧 PID 猜 ----
+# 为什么换掉旧方案：旧方案读 .camera.lock/supervisor.pid 里的数字，再判断
+# 「这个 PID 还活着吗」——但 PID 会被系统复用，重启后那个号很可能属于别的进程，
+# 于是出现「以为相机在跑、其实没有」的偶发启动失败（实测踩过：
+# 锁里记着 493，而 /proc/493 早就不是本项目的东西了）。
+#
+# flock 的语义天然正确：
+#   - 锁随持有进程的 fd 关闭自动释放（正常退出、被 kill、崩溃都算）
+#   - 锁文件放 /run（tmpfs），重启一定清空，不可能残留上一次开机的状态
+#   - 不依赖任何 PID 判断，也就不存在 PID 复用问题
+# 下面的 .camera.lock/*.pid 仍然写，但只作为「诊断记录」，不再作为启动判据。
+RUN_LOCK=/run/fly_licheeRV_preview.lock
+LOCK=/code/fly_LicheeRV/.camera.lock
 LOG=/tmp/fly_licheerv_capture.log
 CAM_PID=''
 GUARD_PID=''
 OWN_LOCK=0
 CHANGED=0
+FLOCK_FD=0
 clock() { devmem "$REG" 32; }
 finish() {
     code=$?
@@ -431,11 +445,11 @@ finish() {
         fi
     fi
     if [ -n "$GUARD_PID" ]; then kill "$GUARD_PID" 2>/dev/null || :; fi
+    # 清 PID 记录（诊断用）与目录。flock 不需要手动释放：
+    # fd 9 会随进程退出被内核关闭，锁自动释放。
     if [ "$OWN_LOCK" -eq 1 ]; then
-        if [ -f "$LOCK/supervisor.pid" ] && [ "$(cat "$LOCK/supervisor.pid")" = "$$" ]; then
-            rm -f "$LOCK/supervisor.pid" "$LOCK/camera.pid" "$LOCK/guard.pid"
-            rmdir "$LOCK" || echo LOCK_RELEASE_FAILED
-        fi
+        rm -f "$LOCK/supervisor.pid" "$LOCK/camera.pid" "$LOCK/guard.pid" 2>/dev/null || :
+        rmdir "$LOCK" 2>/dev/null || :
     fi
     if [ "$OWN_LOCK" -eq 1 ]; then
         echo "FINAL_CLOCK=$(clock)"
@@ -451,13 +465,35 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 [ -x "$ROOT/camera" ] || { echo 'Missing /code/fly_LicheeRV/camera'; exit 3; }
 [ "$(uname -r)" = '5.10.4-tag-' ] || { echo WRONG_KERNEL; exit 3; }
-if [ -e "$LOCK" ]; then
-    echo 'CHECKING_PREVIOUS_LOCK'
-    if ! sh "$ROOT/stop.sh" --recover; then
-        echo 'CAMERA_IN_USE; to stop it: sh /code/fly_LicheeRV/stop.sh'
-        exit 3
-    fi
+
+# ---------------------------------------------------------------------------
+# 1) 先抢 flock 独占锁：这是「能否启动」的唯一判据
+# ---------------------------------------------------------------------------
+# -n = 非阻塞：抢不到就说明确实有另一个本项目的实例正在跑，直接退出。
+# 注意 fd 9 必须一直开着（脚本生命周期内），锁才持有；进程一死内核自动释放。
+exec 9>"$RUN_LOCK"
+if ! flock -n 9; then
+    echo 'CAMERA_ALREADY_RUNNING (flock held by another instance)'
+    echo 'CAMERA_IN_USE; to stop it: sh /code/fly_LicheeRV/stop.sh'
+    echo 'NO_CAMERA_TOUCHED: existing session was left running'
+    exit 3
 fi
+echo "LOCK_ACQUIRED flock=$RUN_LOCK"
+
+# ---------------------------------------------------------------------------
+# 2) flock 拿到了，说明没有本项目实例在跑。
+#    这时如果 .camera.lock 还在，只可能是上一次异常退出留下的残留（或断电）。
+#    残留的 PID 一律不信，直接清掉；但只清我们认识的三个文件名。
+# ---------------------------------------------------------------------------
+if [ -e "$LOCK" ]; then
+    echo 'CLEARING_STALE_LOCK'
+    for f in "$LOCK/supervisor.pid" "$LOCK/camera.pid" "$LOCK/guard.pid"; do
+        [ -e "$f" ] && rm -f -- "$f"
+    done
+    rmdir "$LOCK" 2>/dev/null || echo 'LOCK_DIR_NOT_EMPTY (left as-is)'
+fi
+
+# 3) 相机设备真被别人占用时仍要拒绝（别的项目/残留进程），这条与 PID 无关
 if pidof camera camera_pure80 camera_36record camera_capture_first_320 camera_http80 camera_preview80 camera_live80 sample_vio >/dev/null 2>&1; then
     echo 'CAMERA_IN_USE; to stop: sh /code/fly_LicheeRV/stop.sh'
     exit 3
@@ -469,6 +505,8 @@ PARENT=$(cat /sys/kernel/debug/clk/clk_cam0pll/clk_rate)
 [ "$PARENT" -gt 1187000000 ] && [ "$PARENT" -lt 1189000000 ] || { echo WRONG_PARENT_CLOCK; exit 4; }
 mkdir "$LOCK"
 OWN_LOCK=1
+# 这两个 PID 文件只用于诊断（ps 之外想知道谁在跑时看这里），
+# 启动判据已经改为 flock，不再读取它们做判断。
 printf '%s\n' "$$" > "$LOCK/supervisor.pid"
 export LD_LIBRARY_PATH=/mnt/system/usr/lib:/mnt/system/usr/lib/3rd:/usr/bin/lib
 # 预览只走 USB NCM（10.133.124.1）。Wi-Fi 链路已移除，不再探测 wlan0。
@@ -630,7 +668,21 @@ if ! cam_ready; then
     fi
 fi
 echo "CAMERA_READY_WAIT=${READY_WAIT}s"
-ERROR_BEFORE=$(awk '/^[ ]*0[ ]+[0-9]+[ ]+[0-9]+[ ]+[0-9]+/{print $2,$3,$4,$5,$6;exit}' /proc/mipi-rx)
+# MIPI 错误计数器基线。
+# /proc/mipi-rx 的 EccErr/CrcErr/HdrErr/WcErr 是**累计计数**，不是当前故障标志。
+# 偶发的单比特 CRC 错误在正常信号完整性抖动下很常见（实测空转几分钟就会出现 1 次），
+# 旧逻辑「只要和启动时快照不等就杀进程」会误杀完全正常的相机（73fps 跑得好好的被 exit 9）。
+# 现在改为：只在**错误显著增长**（超过阈值）时才判定链路真的坏了。
+MIPI_SNAP() { awk '/^[ ]*0[ ]+[0-9]+[ ]+[0-9]+[ ]+[0-9]+/{print $2,$3,$4,$5,$6;exit}' /proc/mipi-rx 2>/dev/null; }
+# 各类错误的容忍增量（单次采样窗口内）。超过才认为链路故障。
+# CrcErr 给到 50：偶发抖动远小于这个数；真正的排线松动/信号劣化会迅速上百。
+MIPI_TOL_ECC=10
+MIPI_TOL_CRC=50
+MIPI_TOL_HDR=10
+MIPI_TOL_WC=10
+MIPI_TOL_FIFO=10
+ERROR_BEFORE=$(MIPI_SNAP)
+MIPI_LOGGED=''
 # If the supervisor is forcibly killed, recover its camera and clock at the deadline.
 # Ownership checks prevent an old guard from killing a new session or touching its clock.
 # With run_seconds=0 (always-on) there is no deadline, so no guard is spawned.
@@ -841,8 +893,33 @@ while [ "$DURATION" -eq 0 ] || [ $(( $(date +%s) - START )) -lt "$DURATION" ]; d
     TEMP=$(cat /sys/class/thermal/thermal_zone0/temp)
     [ "$TEMP" -lt 74500 ] || { EXIT_REASON=temp_limit; note temp_limit "temp_millic=$TEMP limit_millic=74500"; echo "TEMP_LIMIT=$TEMP"; maybe_restart; exit 7; }
     [ "$(clock)" = "$TARGET" ] || { EXIT_REASON=clock_changed; echo CLOCK_CHANGED; exit 8; }
-    ERROR_NOW=$(awk '/^[ ]*0[ ]+[0-9]+[ ]+[0-9]+[ ]+[0-9]+/{print $2,$3,$4,$5,$6;exit}' /proc/mipi-rx)
-    [ "$ERROR_NOW" = "$ERROR_BEFORE" ] || { EXIT_REASON=mipi_changed; echo "MIPI_CHANGED before=$ERROR_BEFORE after=$ERROR_NOW"; exit 9; }
+    # MIPI 链路健康：只报「显著增长」，容忍偶发抖动。
+    # 旧逻辑是 [ "$ERROR_NOW" = "$ERROR_BEFORE" ] || exit 9 ——
+    # 计数器只要动一格就杀进程，正常相机也会被误杀（实测：空转 ~90 秒必掉）。
+    ERROR_NOW=$(MIPI_SNAP)
+    if [ -n "$ERROR_NOW" ] && [ -n "$ERROR_BEFORE" ] && [ "$ERROR_NOW" != "$ERROR_BEFORE" ]; then
+        # 逐项算增量，任一超过容忍阈值才算链路故障
+        MIPI_BAD=0
+        set -- $ERROR_BEFORE; e0=$1; c0=$2; h0=$3; w0=$4; f0=$5
+        set -- $ERROR_NOW;    e1=$1; c1=$2; h1=$3; w1=$4; f1=$5
+        de=$((e1-e0)); dc=$((c1-c0)); dh=$((h1-h0)); dw=$((w1-w0)); df=$((f1-f0))
+        [ "$de" -le "$MIPI_TOL_ECC" ]  || MIPI_BAD=1
+        [ "$dc" -le "$MIPI_TOL_CRC" ]  || MIPI_BAD=1
+        [ "$dh" -le "$MIPI_TOL_HDR" ]  || MIPI_BAD=1
+        [ "$dw" -le "$MIPI_TOL_WC" ]   || MIPI_BAD=1
+        [ "$df" -le "$MIPI_TOL_FIFO" ] || MIPI_BAD=1
+        if [ "$MIPI_BAD" -eq 1 ]; then
+            EXIT_REASON=mipi_changed
+            echo "MIPI_CHANGED before=$ERROR_BEFORE after=$ERROR_NOW delta=($de $dc $dh $dw $df)"
+            exit 9
+        fi
+        # 增量在容忍范围内：只提示一次，不杀进程
+        if [ "$MIPI_LOGGED" != "$ERROR_NOW" ]; then
+            echo "MIPI_TOLERATED before=$ERROR_BEFORE after=$ERROR_NOW delta=($de $dc $dh $dw $df)"
+            MIPI_LOGGED=$ERROR_NOW
+        fi
+        ERROR_BEFORE=$ERROR_NOW
+    fi
     NEW_STATS=$(grep '^capture_frames=' "$LOG" | tail -n 1 || :)
     if [ -n "$NEW_STATS" ] && [ "$NEW_STATS" != "$LAST_STATS" ]; then
         echo "$NEW_STATS"
