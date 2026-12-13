@@ -55,9 +55,19 @@ start() {
 
     cd "$ROOT" || { log "BOOT_START_FAILED reason=cd_failed"; return 3; }
     # 守护脚本自己会用 flock 判断能否启动，这里不需要预先探锁。
-    sh "$ROOT/start.sh" >> "$LOG" 2>&1 &
+    #
+    # ⚠ 必须用 setsid 让 start.sh 脱离本脚本的进程组/会话。
+    # 原因：本脚本（S99flycamera）执行完 start 就退出了。如果 start.sh 还在
+    # 同一个会话里，init 收尾这个会话时会向整个进程组发 SIGHUP，
+    # start.sh 的 `trap 'exit 129' HUP` 立刻退出，接着 camera 的
+    # PR_SET_PDEATHSIG(SIGTERM) 生效 → 相机"优雅退出"（日志表现为
+    # rc=0 reason=stopped_by_signal stop_signal=15），
+    # 而 start.sh 看到相机没了就判 camera_crash → auto_restart 无限循环。
+    # 这就是"开机自启后一分钟内自己挂掉"的真正原因。
+    # setsid 后 start.sh 属于独立会话，父进程变 init，不再受本脚本退出影响。
+    setsid sh "$ROOT/start.sh" < /dev/null >> "$LOG" 2>&1 &
     sup=$!
-    log "BOOT_START_LAUNCHED supervisor=$sup"
+    log "BOOT_START_LAUNCHED supervisor=$sup (detached via setsid)"
 
     # 守护脚本若因为「已有实例在跑」而退出，wait 会立刻返回；
     # 这时不代表失败，先看是否已经有别的实例在服务。

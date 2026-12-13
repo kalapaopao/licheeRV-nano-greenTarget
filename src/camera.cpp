@@ -498,18 +498,34 @@ static void encoder_worker(const char* preview_dump_prefix){
                         bool flush_preroll=false;
                         if(in_sess){
                             if(avi_owner!=sdir){
-                                if(avi.is_open() && !avi.finish())recording_failed=1;
+                                if(avi.is_open()){
+                                    // 关掉上一段前，把这段视频的最终状态记下来。
+                                    // 之前 0 字节的 AVI 完全查不出原因：不知道是没写、
+                                    // 写失败、还是 flush 丢了。这几行日志能直接区分。
+                                    const long bw=avi.bytes_written();
+                                    const size_t nf=avi.frames();
+                                    if(!avi.finish())recording_failed=1;
+                                    DIAGF(gt::kDiagAvi,
+                                          "AVI_CLOSE_OWNER_CHANGE dir=%s frames=%zu bytes_before_finish=%ld failed=%d\n",
+                                          avi_owner.c_str(),nf,bw,(int)avi.failed());
+                                }
                                 if(!avi.open_named(sdir,"video")){
                                     recording_failed=1; running=0;
                                 }else{
                                     avi_owner=sdir;
                                     avi_index=0;      // 每段视频的帧号从 0 开始
                                     flush_preroll=true;   // 新会话：先补预录帧
+                                    DIAGF(gt::kDiagAvi,"AVI_OPEN dir=%s\n",sdir.c_str());
                                 }
                             }
                         }else if(!avi_owner.empty()){
                             // 会话刚刚结束：把这一段 AVI 收尾
+                            const long bw=avi.bytes_written();
+                            const size_t nf=avi.frames();
                             if(!avi.finish())recording_failed=1;
+                            DIAGF(gt::kDiagAvi,
+                                  "AVI_CLOSE_SESSION dir=%s frames=%zu bytes_before_finish=%ld failed=%d\n",
+                                  avi_owner.c_str(),nf,bw,(int)avi.failed());
                             avi_owner.clear();
                             avi_index=0;
                         }else if(!avi.is_open() && (!g_log.running() || !g_log.trigger_mode())){
@@ -876,6 +892,28 @@ int main(int argc,char** argv){
         g_video_preroll_ms=log_video_preroll;
         lc.postroll_ms=static_cast<int>(log_postroll);
         lc.max_seconds=static_cast<int>(log_maxsec);
+        // 落地后的触发抑制窗口（毫秒）：挡住落地弹跳/碰撞引起的假起飞边沿。
+        {
+            const char* env_g=getenv("LOG_RETRIGGER_GUARD_MS");
+            if(env_g && *env_g){
+                int v=atoi(env_g);
+                lc.retrigger_guard_ms=(v>=0)?v:5000;
+            }
+        }
+        // 磁盘保护：会话数量上限 + 录像目录字节上限，任一超标就删最旧的会话。
+        // 不设的话录像会无限增长，写满分区后连日志都写不进去（实测踩过）。
+        {
+            const char* env_ms=getenv("LOG_MAX_SESSIONS");
+            if(env_ms && *env_ms){
+                int v=atoi(env_ms);
+                lc.max_sessions=(v>=0)?v:20;
+            }
+            const char* env_mb=getenv("LOG_MAX_RECORD_BYTES");
+            if(env_mb && *env_mb){
+                long long v=atoll(env_mb);
+                lc.max_record_bytes=(v>=0)?v:0;
+            }
+        }
         char mbuf[512];
         snprintf(mbuf,sizeof(mbuf),"build=%s %s",__DATE__,__TIME__);
         g_log.add_meta(mbuf);
@@ -1132,6 +1170,57 @@ int main(int argc,char** argv){
     //    取帧 → 抽点检测 → 筛选/卡尔曼/角度 → 画框 → 发串口 → 交编码 → 记一行
     // ======================================================================
     unsigned long count=0,dups=0,timeouts=0;
+    // =======================================================================
+    // VI 停流检测：严格区分「首帧超时」和「运行中停流」两种故障
+    // =======================================================================
+    // 实测故障：/proc/cvitek/vi 的收帧计数卡住、帧率变 0，但进程还活着、
+    // 串口还在收，start.sh 也以为正常。结果是后续每次触发都生成空会话。
+    //
+    // 为什么必须分两种：
+    //   首帧超时 = VI/ISP 初始化失败、sensor 没起来 → 给足够时间（30s）
+    //   运行中停流 = 已经出过帧，后来停了 → 这是驱动/链路问题，
+    //                必须立刻报（8s），绝不能被"启动宽限期"吞掉。
+    // 之前的 bug：用「进入循环后的时间」做宽限，导致「开机 11 秒时已经出过
+    // 105 帧然后停流」被宽限期盖住，日志里永远看不到停流。
+    //
+    // 计时一律用单调时钟（monotonic_us），不受墙钟跳变影响。
+    const double kFirstFrameTimeoutS=30.0;   // 等首帧的上限
+    const double kViStallTimeoutS=8.0;       // 出过帧后，停多久算停流
+    const gt::MonoUs loop_enter_us=gt::monotonic_us();
+    gt::MonoUs last_frame_mono_us=loop_enter_us;
+    unsigned long vi_fail_streak=0;          // 连续取帧失败次数（成功即清零）
+    bool got_first_frame=false;              // 是否已经成功拿到过帧
+    uint64_t first_frame_mono_us=0;          // 首帧时刻（诊断用）
+
+    // ---- 测试桩：注入取帧故障（只在独立预览/录像模式下允许）---------------
+    // VI_STALL_TEST=no_frame     启动后始终无帧（测首帧超时）
+    // VI_STALL_TEST=stall_early  先出帧，然后在开机后 N 秒内模拟停流
+    // VI_STALL_TEST_AT_S=<秒>     stall_early 的触发时刻（默认 10，故意 < 30）
+    // VI_STALL_TEST_HOLD_S=<秒>   模拟持续多久（默认 20，够跨过 8s 阈值）
+    // ⚠ 这三个变量只在 uart_tx 关闭（独立模式）时生效，见下方校验；
+    //   带控制输出的启动路径绝不会注入故障。
+    const char* stall_test=getenv("VI_STALL_TEST");
+    const bool stall_test_on=(stall_test && *stall_test);
+    double stall_test_at_s=10.0;
+    double stall_test_hold_s=20.0;
+    if(const char* v=getenv("VI_STALL_TEST_AT_S")){double d=atof(v);if(d>0)stall_test_at_s=d;}
+    if(const char* v=getenv("VI_STALL_TEST_HOLD_S")){double d=atof(v);if(d>0)stall_test_hold_s=d;}
+    bool stall_test_engaged=false;
+    if(stall_test_on){
+        // 安全闸：测试桩会人为让取帧失败，绝不能出现在带控制输出的飞行路径上。
+        // 只允许在「独立预览/录像」模式（uart_tx=false，不发控制帧给电控）下启用。
+        // 一旦发现 uart_tx=true 就拒绝启动，而不是"忽略这个变量继续跑"——
+        // 静默忽略会让人以为在测故障，实际测的是正常路径。
+        if(uart_tx){
+            fprintf(stderr,
+                    "VI_STALL_TEST 只允许在独立预览/录像模式使用（需要 UART_TX_ENABLE=false），"
+                    "当前 uart_tx=true（会向电控发控制帧），拒绝启动\n");
+            return 2;
+        }
+        fprintf(stderr,"VI_STALL_TEST mode=%s at=%.1fs hold=%.1fs (仅测试用，故障为模拟注入)\n",
+                stall_test,stall_test_at_s,stall_test_hold_s);
+        fflush(stderr);
+    }
     uint64_t firstpts=0,lastpts=0;
     double start=now(),first=0,last=0,report=start;
     bool diag_applied=false;
@@ -1142,10 +1231,87 @@ int main(int argc,char** argv){
     uint64_t last_window_pts=0;
     while(running){
         VIDEO_FRAME_INFO_S frame{};
-        if(CVI_VI_GetChnFrame(0,0,&frame,1000)){
-            if(running)++timeouts;
+        // ---- 测试桩：模拟取帧失败（绝不改真实 VI，只是跳过取帧）----------
+        bool simulate_fail=false;
+        if(stall_test_on){
+            const double since_enter=(gt::monotonic_us()-loop_enter_us)/1e6;
+            if(!strcmp(stall_test,"no_frame")){
+                simulate_fail=true;      // 始终无帧
+            }else if(!strcmp(stall_test,"stall_early") && got_first_frame){
+                // 出过帧后，在 since_enter ∈ [at, at+hold) 区间内模拟停流
+                if(since_enter>=stall_test_at_s && since_enter<stall_test_at_s+stall_test_hold_s){
+                    if(!stall_test_engaged){
+                        stall_test_engaged=true;
+                        fprintf(stderr,"VI_STALL_TEST_ENGAGED at=%.1fs (开始模拟停流)\n",since_enter);
+                        fflush(stderr);
+                    }
+                    simulate_fail=true;
+                }
+            }
+        }
+        if(simulate_fail || CVI_VI_GetChnFrame(0,0,&frame,1000)){
+            if(!running)continue;
+            ++timeouts;
+            ++vi_fail_streak;
+            const gt::MonoUs now_us=gt::monotonic_us();
+            const double stalled_s=(now_us-last_frame_mono_us)/1e6;
+            const double since_enter_s=(now_us-loop_enter_us)/1e6;
+            // 两种故障分开判定，日志前缀不同，便于 grep 区分
+            const char* fail_kind=nullptr;
+            if(!got_first_frame){
+                // 阶段 1：还一帧都没拿到 → 首帧超时（VI/ISP 初始化失败）
+                if(since_enter_s>=kFirstFrameTimeoutS) fail_kind="VI_NO_FIRST_FRAME";
+            }else{
+                // 阶段 2：已经出过帧 → 停 8 秒就是真停流，不再受宽限期影响
+                if(stalled_s>=kViStallTimeoutS) fail_kind="VI_STALL_AFTER_FRAMES";
+            }
+            if(fail_kind){
+                fprintf(stderr,
+                        "%s no_frame_for=%.1fs since_enter=%.1fs got_first=%d first_frame_at=%.1fs "
+                        "fail_streak=%lu timeouts=%lu frames=%lu%s -> 主动退出，"
+                        "等待 auto_restart 重新初始化 VI\n",
+                        fail_kind,stalled_s,since_enter_s,(int)got_first_frame,
+                        got_first_frame?(first_frame_mono_us-loop_enter_us)/1e6:-1.0,
+                        vi_fail_streak,timeouts,count,
+                        stall_test_on?" (VI_STALL_TEST 模拟注入，非真实故障)":"");
+                fflush(stderr);
+                // 打印 VI 状态快照，便于事后对比故障前后计数（真实故障时才有意义）
+                if(!stall_test_on){
+                    FILE* f=fopen("/proc/cvitek/vi","r");
+                    if(f){
+                        char buf[512];
+                        while(fgets(buf,sizeof buf,f)){
+                            if(strstr(buf,"DevID")||strstr(buf,"Depth")||strstr(buf,"FrameRate")||
+                               strstr(buf,"Width")||strstr(buf,"Height")){
+                                fprintf(stderr,"VI_STATE %s",buf);
+                            }
+                        }
+                        fclose(f);
+                    }
+                    fflush(stderr);
+                }
+                // 标记录像失败：让 run_history 里能看到明确原因，
+                // 而不是留下一个看起来正常的空会话目录。
+                recording_failed=1;
+                running=0;
+                break;
+            }
             continue;
         }
+        // 取帧成功：清空连续失败计数并刷新最后成功时刻
+        vi_fail_streak=0;
+        last_frame_mono_us=gt::monotonic_us();
+        if(!got_first_frame){
+            got_first_frame=true;
+            first_frame_mono_us=last_frame_mono_us;
+            // 首帧一到，启动宽限期立即结束：之后再停 8 秒就是真停流
+            fprintf(stderr,"VI_FIRST_FRAME at=%.2fs (宽限期结束)\n",
+                    (first_frame_mono_us-loop_enter_us)/1e6);
+            fflush(stderr);
+        }
+        // 取帧成功：清空连续失败计数并刷新最后成功时刻
+        vi_fail_streak=0;
+        last_frame_mono_us=gt::monotonic_us();
         // 取帧成功立刻建立帧元数据：帧号 + 原始 PTS + 采集时刻（不是曝光时刻）。
         // 后面所有异步环节（串口线程）只拿这份 POD 拷贝，绝不持有 VIDEO_FRAME_INFO_S。
         gt::FrameTiming timing{};
@@ -1640,6 +1806,20 @@ int main(int argc,char** argv){
                   preview_replaced.load(),
                   lst.ring_rows,
                   lst.open ? 1 : 0);
+
+            // AVI 写入健康度：每 5 秒一行，能回答「录像到底有没有在长」。
+            // 之前只有会话结束时才知道 AVI 是否正常，中途出问题完全看不见。
+            //   open=0          没有正在写的文件（待机，正常）
+            //   open=1 bytes>0  正在写，bytes 应该在涨
+            //   open=1 bytes=-1 文件句柄异常
+            //   failed=1        写失败，后续帧会被丢弃
+            DIAGF(gt::kDiagAvi,
+                  "AVI_STATE open=%d frames=%zu bytes=%ld failed=%d owner=%s\n",
+                  avi.is_open() ? 1 : 0,
+                  avi.frames(),
+                  avi.bytes_written(),
+                  (int)avi.failed(),
+                  avi_owner.empty() ? "-" : avi_owner.c_str());
 
             // 检测耗时；打印完把窗口统计清零
             if(det_count){

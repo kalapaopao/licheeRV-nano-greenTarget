@@ -43,8 +43,25 @@ struct LogCfg {
   std::string dir = "logs";
   int preroll_ms = 3000;      // 预录窗口（只在 trigger 模式有意义）
   int postroll_ms = 2000;     // 落地后继续记多久（收撞击后的尾声）
+  // 落地后的触发抑制窗口（毫秒）。
+  // 为什么需要：落地瞬间的弹跳/碰撞会让电控误判成再次起飞，产生一个假的
+  // FLIGHT 边沿。若直接当成新飞行，会把刚录好的一段掐断（close_reason=retriggered），
+  // 视频和数据都只剩一两秒——实测踩过（185 帧 ≈ 2.3 秒）。
+  // 电控侧虽然有 ~10 秒的发送间隔保护，但我们不能依赖对方固件：
+  // 这里自己再兜一层，落地后这段时间内收到的 FLIGHT 边沿直接丢弃。
+  // 0 = 不抑制（旧行为）。
+  int retrigger_guard_ms = 5000;
   int max_seconds = 30;       // 单会话上限：防止一直不离开 FLIGHT 时写满卡
   int ring_rows = 2048;       // 环形缓冲行数；180 行/秒时约 11 秒
+  // 会话目录保留数量上限（0 = 不限，旧行为）。
+  // 每次开新会话前检查，超出就删最旧的几个。
+  // 为什么必须有：录像目录在 SD 卡上只增不减，飞几十次就能吃掉几 GB；
+  // 板子 /tmp 只有 64MB、根分区也有限，写满后 start.sh 连日志都写不进去，
+  // 表现为「程序启动即失败、日志全空」——实测踩过，极难排查。
+  int max_sessions = 20;
+  // 录像目录总字节上限（0 = 不限）。超过就删最旧会话直到降到上限以下。
+  // 与 max_sessions 是「或」的关系：任一超标就清理。
+  long long max_record_bytes = 1024LL * 1024 * 1024;   // 1GB
 };
 
 struct LogStats {
@@ -54,6 +71,7 @@ struct LogStats {
   unsigned long rows_video = 0;    // 视频侧车行数
   unsigned long dropped = 0;       // 会话内缓冲溢出丢的行数（>0 说明写盘跟不上）
   unsigned long triggers = 0;      // 收到的起飞边沿次数
+  unsigned long suppressed = 0;    // 被落地抑制窗口挡掉的假触发次数
   int open = 0;                    // 当前是否有会话在写
   int ring_rows = 0;               // 环形缓冲当前行数（待机期应增长到预录窗口上限）
   int last_session_ms = -1;        // 距最近一次会话开/关的毫秒数
@@ -120,6 +138,9 @@ class FrameLog {
   int open_append(const std::string& path, bool truncate);
   bool make_dir(const std::string& path);
   void set_error(const std::string& what);
+  // 清理旧会话目录：保留最新的 max_sessions 个，并保证总量不超过 max_record_bytes。
+  // 在 open_session 之前调用，避免磁盘被历史录像吃光。
+  void prune_old_sessions();
 
   LogCfg cfg_;
   bool configured_ = false;
@@ -154,6 +175,10 @@ class FrameLog {
   MonoUs last_session_end_us_ = 0;
   bool land_seen_ = false;          // 写线程是否已经看到落地边沿
   MonoUs land_seen_us_ = 0;         // 看到落地边沿的本地时刻（postroll 从这里开始算）
+  // 落地抑制窗口用：最近一次落地的本地 monotonic 时刻（0 = 还没落过地）
+  MonoUs last_land_mono_us_ = 0;
+  // 被抑制窗口挡掉的假触发次数（诊断用，看 LOG_TRIGGER_SUPPRESSED 日志）
+  std::atomic<unsigned long> suppressed_{0};
 
   // 触发/落地信号（生产者写，写线程读）
   std::atomic<unsigned long> trigger_seq_{0};

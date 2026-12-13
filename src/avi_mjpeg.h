@@ -64,6 +64,10 @@ class AviMjpegWriter {
         }
         file_ = fopen(path_.c_str(), "wb");
         if (!file_) { perror("RECORDING_OPEN_FAILED"); return false; }
+        // Each AVI has its own offsets, timing and frame sizes.
+        index_.clear();
+        first_pts_ = last_pts_ = 0;
+        max_frame_ = 0;
         bool ok = true;
         ok &= four(file_, "RIFF") && u32(file_, 0) && four(file_, "AVI ");
         ok &= four(file_, "LIST");
@@ -126,6 +130,19 @@ public:
     bool is_open() const { return file_ != nullptr; }
     const std::string& path() const { return path_; }
     size_t frames() const { return index_.size(); }
+    // 诊断用：当前已写字节数（ftell）与是否失败。
+    // 出事时能立刻区分「文件根本没开」「开了但没写进去」「写了但没 flush」。
+    long bytes_written() const {
+        if (!file_) return -1;
+        long p = ftell(file_);
+        return p < 0 ? -1 : p;
+    }
+    bool failed() const { return failed_; }
+    // 验收用：索引条目数（应等于 frames()）。AVI 头里的 idx1 条数必须和它一致，
+    // 否则播放器能打开但拖动/跳帧会错位。台架测试逐条核对时用这个。
+    size_t index_size() const { return index_.size(); }
+    // 验收用：movi 起点相对文件头的偏移（idx1 里的 offset 都以它为基准）
+    long movi_fourcc_pos() const { return movi_fourcc_pos_; }
     bool write(const std::string& dir, const unsigned char* jpeg, size_t len, uint64_t pts) {
         if (failed_) return false;
         if (!file_ && !start(dir)) { failed_ = true; return false; }        // RIFF/AVI 1.0 uses 32-bit offsets. Stop before it can overflow.
@@ -145,6 +162,18 @@ public:
         if (index_.size() == 1) first_pts_ = pts;
         last_pts_ = pts;
         if (len > max_frame_) max_frame_ = static_cast<uint32_t>(len);
+        // 定期把 stdio 缓冲刷到磁盘。
+        // 为什么必须这么做：fopen 用的是块缓冲（默认 4~64KB），如果进程被 SIGTERM/
+        // SIGKILL 直接干掉，缓冲区里的数据全部丢失，文件停在 0 字节 —— 实测踩过：
+        // close_reason=retriggered/shutdown 的会话 video.avi 都是 0 字节，而
+        // video_frames.csv（另一个 fd，写后 fdatasync）却有几百行，两边完全对不上。
+        // 每 32 帧（80fps 下约 0.4 秒）flush 一次，代价可忽略，被强杀最多丢 0.4 秒。
+        if ((index_.size() & 31u) == 0u) {
+            if (fflush(file_) != 0) {
+                perror("RECORDING_FLUSH_FAILED");
+                failed_ = true; return false;
+            }
+        }
         return true;
     }
     bool u16_padding() { const unsigned char zero = 0; return put(file_, &zero, 1); }

@@ -16,6 +16,8 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <dirent.h>
+#include <algorithm>
 #include <time.h>
 #include <unistd.h>
 
@@ -99,6 +101,131 @@ bool FrameLog::make_dir(const std::string& path) {
   return false;
 }
 
+// ---------------------------------------------------------------------------
+// 旧会话清理：保证录像目录不会无限增长
+// ---------------------------------------------------------------------------
+// 背景：这块板子 /tmp 只有 64MB tmpfs，根分区 29.6G。之前实测把 61MB 的会话
+// 备份到 /tmp 后，start.sh 连日志都写不进去，表现为「启动即失败、日志全空」，
+// 极难排查。录像本身每次几 MB 到几十 MB，飞几十次就能吃掉几 GB。
+//
+// 策略（两道闸，任一超标就删最旧的）：
+//   1) 会话个数 > max_sessions
+//   2) 录像目录总字节 > max_record_bytes
+// 只删 sess_* 目录，且从最旧的开始；绝不动其它文件（不 rm -rf 未知内容）。
+// ---------------------------------------------------------------------------
+namespace {
+struct SessionEntry {
+  std::string path;
+  long long bytes;
+  time_t mtime;
+};
+
+long long dir_size_recursive(const std::string& path) {
+  long long total = 0;
+  DIR* d = ::opendir(path.c_str());
+  if (!d) return 0;
+  struct dirent* e;
+  while ((e = ::readdir(d)) != nullptr) {
+    if (e->d_name[0] == '.' &&
+        (e->d_name[1] == '\0' || (e->d_name[1] == '.' && e->d_name[2] == '\0'))) {
+      continue;
+    }
+    std::string p = path + "/" + e->d_name;
+    struct stat st;
+    if (::lstat(p.c_str(), &st) != 0) continue;
+    if (S_ISDIR(st.st_mode)) {
+      total += dir_size_recursive(p);
+    } else if (S_ISREG(st.st_mode)) {
+      total += static_cast<long long>(st.st_size);
+    }
+  }
+  ::closedir(d);
+  return total;
+}
+
+// 只删目录里的普通文件，再 rmdir；不递归 rm -rf 未知结构。
+bool remove_session_dir(const std::string& path) {
+  DIR* d = ::opendir(path.c_str());
+  if (!d) return false;
+  struct dirent* e;
+  while ((e = ::readdir(d)) != nullptr) {
+    if (e->d_name[0] == '.' &&
+        (e->d_name[1] == '\0' || (e->d_name[1] == '.' && e->d_name[2] == '\0'))) {
+      continue;
+    }
+    std::string p = path + "/" + e->d_name;
+    struct stat st;
+    if (::lstat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
+      ::unlink(p.c_str());
+    }
+  }
+  ::closedir(d);
+  return ::rmdir(path.c_str()) == 0;
+}
+}  // namespace
+
+void FrameLog::prune_old_sessions() {
+  if (cfg_.max_sessions <= 0 && cfg_.max_record_bytes <= 0) {
+    return;   // 两个上限都关了：保持旧行为（不限）
+  }
+  if (dir_.empty()) return;
+
+  std::vector<SessionEntry> sessions;
+  DIR* d = ::opendir(dir_.c_str());
+  if (!d) return;
+  struct dirent* e;
+  while ((e = ::readdir(d)) != nullptr) {
+    // 只认 sess_ 开头的目录，其它一律忽略（防止误删用户文件）
+    if (::strncmp(e->d_name, "sess_", 5) != 0) continue;
+    std::string p = dir_ + "/" + e->d_name;
+    struct stat st;
+    if (::lstat(p.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+    SessionEntry se;
+    se.path = p;
+    se.bytes = dir_size_recursive(p);
+    se.mtime = st.st_mtime;
+    sessions.push_back(se);
+  }
+  ::closedir(d);
+  if (sessions.empty()) return;
+
+  // 按修改时间升序 = 最旧的在前
+  std::sort(sessions.begin(), sessions.end(),
+            [](const SessionEntry& a, const SessionEntry& b) { return a.mtime < b.mtime; });
+
+  long long total = 0;
+  for (const auto& s : sessions) total += s.bytes;
+
+  size_t idx = 0;
+  size_t removed = 0;
+  long long freed = 0;
+  const size_t count_limit =
+      cfg_.max_sessions > 0 ? static_cast<size_t>(cfg_.max_sessions) : 0;
+
+  while (idx < sessions.size()) {
+    const size_t remaining = sessions.size() - idx;
+    const bool over_count = count_limit > 0 && remaining > count_limit;
+    const bool over_bytes = cfg_.max_record_bytes > 0 && total > cfg_.max_record_bytes;
+    if (!over_count && !over_bytes) break;
+
+    // 永远保留最新那一个：正在写的会话不能被删
+    if (remaining <= 1) break;
+
+    if (remove_session_dir(sessions[idx].path)) {
+      total -= sessions[idx].bytes;
+      freed += sessions[idx].bytes;
+      ++removed;
+    }
+    ++idx;
+  }
+
+  if (removed > 0) {
+    fprintf(stdout, "LOG_PRUNE removed=%zu freed=%.2fMB remaining=%zu total=%.2fMB\n",
+            removed, freed / 1048576.0, sessions.size() - removed, total / 1048576.0);
+    fflush(stdout);
+  }
+}
+
 int FrameLog::open_append(const std::string& path, bool truncate) {
   int flags = O_WRONLY | O_CREAT | O_CLOEXEC;
   flags |= truncate ? O_TRUNC : O_APPEND;
@@ -145,6 +272,11 @@ bool FrameLog::start(const LogCfg& cfg) {
     fprintf(stderr, "LOG: %s\n", last_error().c_str());
     return false;
   }
+
+  // 启动时先清理一次历史堆积。
+  // 只在 open_session 里清是不够的：如果一直不触发飞行，上一次运行留下的
+  // 几十个会话会永远躺在卡里。开机就清一次，保证磁盘占用立刻回到上限内。
+  prune_old_sessions();
 
   ring_.assign(static_cast<size_t>(cfg_.ring_rows), Row());
   cap_ = cfg_.ring_rows;
@@ -281,6 +413,9 @@ void FrameLog::on_mcu(const McuState& m, MonoUs rx_us) {
   } else if (prev == static_cast<int>(kMcuStateFlight) &&
              m.state != static_cast<int>(kMcuStateFlight)) {
     land_us_.store(rx_us);
+    // 记录「落地」的本地时刻，供触发抑制窗口使用。
+    // 用本地 monotonic 而不是 rx_us：两者基准不同，做时间差会算错。
+    last_land_mono_us_ = monotonic_us();
   }
 
   // 只有显式打开 mcu_stream 才把 100Hz 原始流也存一份；
@@ -390,6 +525,9 @@ void FrameLog::write_rows(const std::vector<Row>& rows) {
 }
 
 void FrameLog::open_session(MonoUs trigger_us) {
+  // 开新会话前先清理旧会话，防止录像把磁盘吃光。
+  // 必须在这里（而不是定期）做：只有开新会话时才可能产生新的大文件。
+  prune_old_sessions();
   ++session_index_;
   char name[96];
   snprintf(name, sizeof(name), "/sess_%lus_%ld_%03lu", uptime_s(), static_cast<long>(getpid()),
@@ -456,11 +594,23 @@ void FrameLog::open_session(MonoUs trigger_us) {
 
   session_start_us_ = monotonic_us();   // 用「本地开始写」计时，不用生产者给的时间戳：
                                         // 上游时间戳一旦是旧值/换过基准，max_seconds 会立刻误触发
-  if (cfg_.trigger_mode) {
-    // 预录窗口只保留最近 preroll_ms：环形缓冲本来能装更多（约 11 秒），
-    // 但配置说 3 秒就只写 3 秒，避免文件里塞一堆用户没要的旧数据。
+  // ---------------------------------------------------------------------------
+  // 预录窗口下界：用**本地单调时钟**做参照，绝不用 trigger_us。
+  // ---------------------------------------------------------------------------
+  // 踩过的坑：原来写 preroll_floor_us_ = trigger_us - preroll_ms，然后拿它去
+  // 过滤环形缓冲里的 r.ts_us。但 trigger_us 来自电控帧的 rx_us，r.ts_us 来自
+  // 相机帧的 capture_us —— 两个不同源的时钟，长时间空闲后必然漂移错位，
+  // 结果整个缓冲被判定"太旧"而全部丢弃，会话写进去 0 行（实测：
+  // ring_rows=2048 但 frames=0，紧接着生成一个空目录）。
+  //
+  // 现在改成：下界 = 现在 - preroll_ms（本地时钟），而 r.ts_us 也是本地
+  // monotonic（on_frame 传的是 t.capture_mono_us），同一时钟，比较才有意义。
+  // 若环形缓冲里的行确实比这个下界还旧，说明相机已经很久没出帧（VI 停流），
+  // 那是真故障，此时宁可写空也不该把陈旧画面当成"起飞前画面"。
+  if (cfg_.trigger_mode && cfg_.preroll_ms > 0) {
     const MonoUs pre = static_cast<MonoUs>(cfg_.preroll_ms) * 1000ULL;
-    preroll_floor_us_ = trigger_us > pre ? trigger_us - pre : 0;
+    const MonoUs now_us = monotonic_us();
+    preroll_floor_us_ = now_us > pre ? now_us - pre : 0;
   } else {
     preroll_floor_us_ = 0;
   }
@@ -523,17 +673,33 @@ void FrameLog::close_session(const char* reason) {
   const unsigned long avi_first = sess_avi_first_.load();
   const unsigned long avi_last = sess_avi_last_.load();
   const unsigned long avi_rows = sess_avi_rows_.load();
+  // 空会话判定：这段飞行一行帧数据都没落盘，说明触发时相机根本没在出帧
+  //（VI 停流的典型表现）。必须明确标出来，否则事后只能看到一个"正常收尾"
+  // 的空目录，完全看不出是录像失败。
+  const bool empty_session = (sess_rows_frames_ == 0);
+  const char* video_state = avi_rows > 0 ? "video.avi"
+                                          : (empty_session ? "(none:no_frames)" : "(none)");
   const int mn = snprintf(meta, sizeof(meta),
                           "close_reason=%s\nclose_mono_us=%llu\nland_mono_us=%llu\n"
                           "rows_frames=%lu\nrows_mcu=%lu\ndropped=%lu\n"
-                          "video=%s\nvideo_frames=%lu\nvideo_first_avi=%ld\nvideo_last_avi=%ld\n",
+                          "video=%s\nvideo_frames=%lu\nvideo_first_avi=%ld\nvideo_last_avi=%ld\n"
+                          "record_status=%s\n",
                           reason, static_cast<unsigned long long>(monotonic_us()),
                           static_cast<unsigned long long>(land_us_.load()), sess_rows_frames_,
-                          sess_rows_mcu_, dropped_now, avi_rows > 0 ? "video.avi" : "(none)",
+                          sess_rows_mcu_, dropped_now, video_state,
                           avi_rows, avi_first == kAviNone ? -1L : static_cast<long>(avi_first),
-                          avi_last == kAviNone ? -1L : static_cast<long>(avi_last));
+                          avi_last == kAviNone ? -1L : static_cast<long>(avi_last),
+                          empty_session ? "FAILED_NO_FRAMES" : "OK");
   if (meta_fd_ >= 0 && mn > 0) {
     put_fd(meta_fd_, meta, mn, &err);
+  }
+  // 空会话必须大声报出来，不能只写进 meta 里
+  if (empty_session) {
+    fprintf(stderr,
+            "RECORD_FAILED_NO_FRAMES dir=%s reason=%s (本段飞行 0 帧落盘：触发时相机没有出帧，"
+            "很可能是 VI 停流)\n",
+            session_dir_.c_str(), reason);
+    fflush(stderr);
   }
   if (meta_fd_ >= 0) {
     ::fdatasync(meta_fd_);
@@ -558,6 +724,28 @@ void FrameLog::poll_lifecycle() {
   if (cfg_.trigger_mode) {
     if (seq != handled_trigger_) {
       handled_trigger_ = seq;
+      // ------------------------------------------------------------------
+      // 落地抑制窗口：落地后 retrigger_guard_ms 内收到的 FLIGHT 边沿一律丢弃。
+      // 原因：落地瞬间的弹跳/碰撞会让电控误判成再次起飞。若不挡，刚录好的
+      // 一段会被 close_session("retriggered") 掐断，视频和数据只剩一两秒。
+      // 电控侧虽有 ~10s 保护，但不该依赖对方固件，这里自己兜一层。
+      // ------------------------------------------------------------------
+      const MonoUs now_us = monotonic_us();
+      if (cfg_.retrigger_guard_ms > 0 && last_land_mono_us_ != 0) {
+        const MonoUs guard = static_cast<MonoUs>(cfg_.retrigger_guard_ms) * 1000ULL;
+        const MonoUs since_land = (now_us > last_land_mono_us_) ? (now_us - last_land_mono_us_) : 0;
+        if (since_land < guard) {
+          suppressed_.fetch_add(1);
+          if (gt::diag(gt::kDiagLog)) {
+            fprintf(stdout,
+                    "LOG_TRIGGER_SUPPRESSED since_land=%llums guard=%dms (落地弹跳误触发，已忽略)\n",
+                    static_cast<unsigned long long>(since_land / 1000ULL),
+                    cfg_.retrigger_guard_ms);
+            fflush(stdout);
+          }
+          return;   // 不关旧会话、不开新会话，保持当前状态
+        }
+      }
       if (session_open_) {
         // 出现了新的起飞边沿：先关掉上一段（可能是误触发），再开新的一段
         close_session("retriggered");
@@ -698,6 +886,7 @@ LogStats FrameLog::stats() const {
   s.rows_video = rows_video_.load();
   s.dropped = dropped_.load();
   s.triggers = triggers_.load();
+  s.suppressed = suppressed_.load();
   s.open = session_open_flag_.load() ? 1 : 0;
   // 环形缓冲行数：待机期应持续增长到预录窗口上限；一直为 0 说明预录没生效
   {

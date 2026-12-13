@@ -123,6 +123,13 @@ LOG_PREROLL_MS=3000
 VIDEO_PREROLL_MS=0
 LOG_POSTROLL_MS=2000
 LOG_MAX_SECONDS=30
+# 落地后的触发抑制窗口（毫秒）：挡住落地弹跳/碰撞引起的假起飞边沿。
+# 电控侧虽有 ~10s 间隔保护，但不依赖对方固件，这里自己再兜一层。
+LOG_RETRIGGER_GUARD_MS=5000
+# 会话保留上限：防止录像目录无限增长把磁盘吃光（0 = 不限）
+LOG_MAX_SESSIONS=20
+# 录像目录总字节上限（0 = 不限）。默认 1GB。
+LOG_MAX_RECORD_MB=1024
 LOG_MCU_STREAM=false
 # 一次飞行（会话）归档完就退出进程，不常驻待命（省电降温）
 EXIT_AFTER_LAND=false
@@ -231,6 +238,9 @@ for cfg in $CONFIG_FILES; do
         video_preroll_ms) VIDEO_PREROLL_MS=$value;;
         log_postroll_ms) LOG_POSTROLL_MS=$value;;
         log_max_seconds) LOG_MAX_SECONDS=$value;;
+log_retrigger_guard_ms) LOG_RETRIGGER_GUARD_MS=$value;;
+log_max_sessions) LOG_MAX_SESSIONS=$value;;
+log_max_record_mb) LOG_MAX_RECORD_MB=$value;;
         log_mcu_stream) LOG_MCU_STREAM=$value;;
         exit_after_land) EXIT_AFTER_LAND=$value;;
         auto_restart) AUTO_RESTART=$value;;
@@ -329,6 +339,9 @@ validate_integer log_preroll_ms "$LOG_PREROLL_MS" 0 10000
 validate_integer video_preroll_ms "$VIDEO_PREROLL_MS" 0 10000
 validate_integer log_postroll_ms "$LOG_POSTROLL_MS" 0 10000
 validate_integer log_max_seconds "$LOG_MAX_SECONDS" 1 300
+validate_integer log_retrigger_guard_ms "$LOG_RETRIGGER_GUARD_MS" 0 60000
+validate_integer log_max_sessions "$LOG_MAX_SESSIONS" 0 10000
+validate_integer log_max_record_mb "$LOG_MAX_RECORD_MB" 0 30000
 case "$LOG_MCU_STREAM" in true|false) ;; *) config_error 'log_mcu_stream must be true or false';; esac
 case "$EXIT_AFTER_LAND" in true|false) ;; *) config_error 'exit_after_land must be true or false';; esac
 case "$AUTO_RESTART" in true|false) ;; *) config_error 'auto_restart must be true or false';; esac
@@ -436,7 +449,11 @@ finish() {
         kill -TERM "$CAM_PID" 2>/dev/null || :
         wait "$CAM_PID" 2>/dev/null || :
     fi
-    if [ "$CHANGED" -eq 1 ]; then
+    # 时钟恢复：不再只看 CHANGED。
+    # 实测死锁：进程在 devmem TARGET 之后、CHANGED=1 之前被干掉，
+    # 恢复分支没执行，寄存器永久停在 TARGET，下次启动直接 CLOCK_NOT_ORIGINAL
+    # 退出且不重启 —— 整块板子起不来。现在只要发现是 TARGET 就恢复。
+    if [ "$OWN_LOCK" -eq 1 ]; then
         current=$(clock || echo ERROR)
         if [ "$current" = "$TARGET" ]; then
             devmem "$REG" 32 "$ORIG" || echo CLOCK_RESTORE_FAILED
@@ -500,7 +517,25 @@ if pidof camera camera_pure80 camera_36record camera_capture_first_320 camera_ht
 fi
 TEMP=$(cat /sys/class/thermal/thermal_zone0/temp)
 [ "$TEMP" -lt 70000 ] || { echo "TOO_HOT_TO_START=$TEMP"; exit 4; }
-[ "$(clock)" = "$ORIG" ] || { echo CLOCK_NOT_ORIGINAL; exit 4; }
+# ---------------------------------------------------------------------------
+# 时钟寄存器自愈
+# ---------------------------------------------------------------------------
+# 正常情况下这里必须是 ORIG（原始值）。但实测踩过一个死锁：
+# 上一轮进程在 devmem TARGET 之后、CHANGED=1 之前被干掉，finish() 的恢复分支
+# 就没执行，寄存器永久停在 TARGET。之后每次启动都在这里 CLOCK_NOT_ORIGINAL
+# 直接 exit 4，而 exit 4 不走 maybe_restart —— 整块板子再也起不来，
+# 只能手动 devmem 恢复（开机自启也一起失效）。
+#
+# 现在改成：发现自己独占锁（说明没有别的实例在跑）且寄存器停在 TARGET，
+# 就主动恢复成 ORIG 再继续启动。只有「不认识的值」才拒绝，那才可能真有问题。
+_CUR_CLOCK=$(clock)
+if [ "$_CUR_CLOCK" = "$TARGET" ]; then
+    echo "CLOCK_STUCK_AT_TARGET 检测到上一轮残留，自动恢复为原始值"
+    devmem "$REG" 32 "$ORIG" || { echo CLOCK_RESTORE_FAILED; exit 4; }
+    sleep 1
+    _CUR_CLOCK=$(clock)
+fi
+[ "$_CUR_CLOCK" = "$ORIG" ] || { echo "CLOCK_NOT_ORIGINAL=$_CUR_CLOCK"; exit 4; }
 PARENT=$(cat /sys/kernel/debug/clk/clk_cam0pll/clk_rate)
 [ "$PARENT" -gt 1187000000 ] && [ "$PARENT" -lt 1189000000 ] || { echo WRONG_PARENT_CLOCK; exit 4; }
 mkdir "$LOCK"
@@ -563,6 +598,14 @@ export LOG_PREROLL_MS="$LOG_PREROLL_MS"
 export VIDEO_PREROLL_MS="$VIDEO_PREROLL_MS"
 export LOG_POSTROLL_MS="$LOG_POSTROLL_MS"
 export LOG_MAX_SECONDS="$LOG_MAX_SECONDS"
+export LOG_RETRIGGER_GUARD_MS="$LOG_RETRIGGER_GUARD_MS"
+# 单位换算成字节传给 camera：0 表示不限
+if [ "$LOG_MAX_RECORD_MB" -gt 0 ]; then
+    export LOG_MAX_RECORD_BYTES=$((LOG_MAX_RECORD_MB * 1024 * 1024))
+else
+    export LOG_MAX_RECORD_BYTES=0
+fi
+export LOG_MAX_SESSIONS="$LOG_MAX_SESSIONS"
 export LOG_MCU_STREAM="$LOG_MCU_STREAM"
 export EXIT_AFTER_LAND="$EXIT_AFTER_LAND"
 
@@ -615,6 +658,30 @@ if [ "$UART_ENABLE" = "true" ] && [ "$UART_DEVICE" = "/dev/ttyS1" ]; then
         echo "UART1_PINMUX A18:$V18->$NEW18 A19:$V19->$NEW19 (6=UART1 RX/TX)"
         note ready "uart1_pinmux A18=$NEW18 A19=$NEW19"
     fi
+fi
+
+# ---------------------------------------------------------------------------
+# 日志大小保护
+# ---------------------------------------------------------------------------
+# LOG 在 /tmp，而 /tmp 是只有 64MB 的 tmpfs（内存盘）。相机每 5 秒打几行统计，
+# 长时间运行会把 /tmp 写满；一旦写满，连 start.sh 自己的 echo 都失败，
+# 表现为「启动即退出、日志全空」——实测踩过，非常难查。
+# 这里在启动前检查：超过阈值就把旧日志截断（保留末尾一小段便于回溯）。
+LOG_MAX_BYTES=${LOG_MAX_BYTES:-8388608}    # 8MB 上限
+if [ -f "$LOG" ]; then
+    _sz=$(wc -c < "$LOG" 2>/dev/null || echo 0)
+    if [ "$_sz" -gt "$LOG_MAX_BYTES" ]; then
+        tail -c 262144 "$LOG" > "$LOG.trim" 2>/dev/null && mv "$LOG.trim" "$LOG" 2>/dev/null || :
+        echo "LOG_TRUNCATED was=${_sz}B keep=256KB (tmpfs 只有 64MB，防止写满导致启动失败)"
+    fi
+fi
+# /tmp 剩余空间兜底：低于 8MB 就清理本项目的临时残留
+_tmp_avail=$(df -k /tmp 2>/dev/null | awk 'NR==2{print $4}')
+if [ -n "${_tmp_avail:-}" ] && [ "$_tmp_avail" -lt 8192 ]; then
+    echo "TMP_LOW_SPACE avail=${_tmp_avail}KB，清理本项目临时文件"
+    rm -f /tmp/fly_licheerv_capture.log.trim /tmp/*.log.trim 2>/dev/null || :
+    # 只删本项目自己的临时残留，不碰别人的文件
+    rm -rf /tmp/old_sess_backup 2>/dev/null || :
 fi
 
 if [ "$RECORDING" -eq 1 ]; then
@@ -866,6 +933,68 @@ maybe_restart() {
 
     echo "AUTO_RESTART round=$ROUND reason=${EXIT_REASON:-normal} ran=${RAN}s delay=${AUTO_RESTART_DELAY_S}s"
     note supervisor_exit "reason=auto_restart round=$ROUND why=${EXIT_REASON:-normal} ran=$RAN"
+
+    # -----------------------------------------------------------------------
+    # 重启前必须确认「旧进程已退出 + 设备已恢复到预期初始状态」
+    # -----------------------------------------------------------------------
+    # exec 会用新进程替换当前 shell，**旧 shell 的 EXIT trap 不会再执行**，
+    # 所以清理只能在这里显式做，不能指望 finish()。
+    # 而且清理失败时绝不能继续 exec：那会让新一轮在脏设备上启动，
+    # 把真正的故障（设备状态不对）伪装成"又一次随机崩溃"。
+    # 正确做法：核验失败就报错退出，让问题暴露出来。
+    _restart_ok=1
+
+    # (a) 相机子进程必须已经退出（不能带着旧 VI 句柄重启）
+    if [ -n "${CAM_PID:-}" ]; then
+        _w=0
+        while cam_alive "$CAM_PID" && [ "$_w" -lt 15 ]; do
+            sleep 1
+            _w=$((_w + 1))
+        done
+        if cam_alive "$CAM_PID"; then
+            echo "AUTO_RESTART_ABORT camera_still_alive pid=$CAM_PID waited=${_w}s"
+            _restart_ok=0
+        fi
+    fi
+
+    # (b) 时钟寄存器必须回到 ORIG（否则新一轮必然 CLOCK_NOT_ORIGINAL）
+    _cur=$(clock 2>/dev/null || echo ERROR)
+    if [ "$_cur" = "$TARGET" ]; then
+        echo "AUTO_RESTART_CLOCK_DIRTY 显式恢复时钟 $TARGET -> $ORIG"
+        devmem "$REG" 32 "$ORIG" >/dev/null 2>&1 || :
+        sleep 1
+        _cur=$(clock 2>/dev/null || echo ERROR)
+    fi
+    if [ "$_cur" != "$ORIG" ]; then
+        echo "AUTO_RESTART_ABORT clock_not_restored current=$_cur expected=$ORIG"
+        _restart_ok=0
+    fi
+
+    # (c) 父时钟必须还是预期值（被改过说明有人动过时钟树）
+    _parent=$(cat /sys/kernel/debug/clk/clk_cam0pll/clk_rate 2>/dev/null || echo 0)
+    if [ "$_parent" -le 1187000000 ] || [ "$_parent" -ge 1189000000 ]; then
+        echo "AUTO_RESTART_ABORT parent_clock_unexpected rate=$_parent"
+        _restart_ok=0
+    fi
+
+    # (d) 温度不能过高
+    _t=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null || echo 0)
+    if [ "$_t" -ge 74500 ]; then
+        echo "AUTO_RESTART_ABORT too_hot temp_millic=$_t"
+        _restart_ok=0
+    fi
+
+    if [ "$_restart_ok" -ne 1 ]; then
+        echo "AUTO_RESTART_STOPPED 清理核验失败，不重启（避免在脏设备上启动把故障藏起来）"
+        note supervisor_exit "reason=auto_restart_verify_failed round=$ROUND"
+        # 交还锁：让运维/下次开机还能重新拉起
+        rm -f "$LOCK/supervisor.pid" "$LOCK/camera.pid" 2>/dev/null || :
+        rmdir "$LOCK" 2>/dev/null || :
+        return 0
+    fi
+
+    echo "AUTO_RESTART_VERIFIED clock=$_cur parent=$_parent temp_millic=$_t"
+
     # 先把锁交出去，避免上一轮的 guard 子进程在新一轮启动后误清理
     rm -f "$LOCK/supervisor.pid" "$LOCK/camera.pid"
     sleep "$AUTO_RESTART_DELAY_S"
@@ -887,6 +1016,18 @@ while [ "$DURATION" -eq 0 ] || [ $(( $(date +%s) - START )) -lt "$DURATION" ]; d
             echo "CAMERA_EXIT_AFTER_LAND (会话已归档)"
             note supervisor_exit "reason=landed_exit rc=0"
             maybe_restart
+            exit 0
+        fi
+        # 相机是被信号停掉（stop_signal=N）而不是自己崩的：
+        # 最典型的是本脚本自己被 SIGHUP 带走时，camera 的 PR_SET_PDEATHSIG
+        # 给它发了 SIGTERM —— 日志里是 rc=0 reason=stopped_by_signal。
+        # 这不是相机的问题，不该记成 camera_crash 触发 auto_restart 循环。
+        if grep -qE 'reason=stopped_by_signal' "$LOG" 2>/dev/null; then
+            EXIT_REASON=supervisor_signaled
+            echo "CAMERA_STOPPED_BY_SIGNAL (监督进程被信号终止，非相机故障)"
+            note supervisor_exit "reason=supervisor_signaled rc=0"
+            # 监督进程若还活着说明是它主动停的，交给上面的正常流程；
+            # 若我们自己也要退出了，就别再 auto_restart（否则无限重启）。
             exit 0
         fi
         EXIT_REASON=camera_crash; echo CAMERA_CRASH; tail -20 "$LOG"; maybe_restart; exit 6; }
