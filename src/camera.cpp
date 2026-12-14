@@ -383,6 +383,13 @@ static void encoder_worker(const char* preview_dump_prefix){
     const size_t kPreRollByteCap=20u*1024*1024;   // 硬上限 20MB：板子 MemAvailable 约 79MB
     // 每帧最多保留 preroll_ms 内的帧；帧率上限按 100fps 估，防止配置写大时爆内存
     auto preroll_trim=[&](gt::MonoUs now_us){
+        // 关闭预录时直接清空并返回：避免 frame_cap 被算成 4 这种"看起来还能存几帧"
+        // 的边界值，也避免 cutoff=now 时反复进出循环。
+        if(g_video_preroll_ms<=0){
+            preroll_ring.clear();
+            preroll_bytes=0;
+            return;
+        }
         const gt::MonoUs cutoff=now_us-(gt::MonoUs)g_video_preroll_ms*1000;
         const size_t frame_cap=(size_t)(g_video_preroll_ms/1000)*100+4;
         while(!preroll_ring.empty() &&
@@ -542,7 +549,14 @@ static void encoder_worker(const char* preview_dump_prefix){
                         }
                         // 新会话刚开：把触发前攒下的帧按时间顺序先写进 AVI，
                         // 这样视频也和 frames.csv 一样带 preroll，起飞瞬间不会缺头。
-                        if(flush_preroll && avi.is_open()){
+                        //
+                        // ⚠ 这段是同步写入，会独占编码线程，期间实时帧只能丢弃。
+                        // 实测（1280x720/q75，video_preroll_ms=1500）：
+                        //   起飞瞬间固定缺 18~27 帧（225~338ms），
+                        //   且视频开头比 frames.csv 晚 100~175ms。
+                        // 因此配置改成 video_preroll_ms=0 后这段不再执行（ring 为空）。
+                        // 若将来要恢复预录，必须先改成分块 flush，否则缺口会随窗口变大。
+                        if(flush_preroll && avi.is_open() && !preroll_ring.empty()){
                             const size_t n=preroll_ring.size();
                             // 打点耗时：这段同步写入会独占编码线程，期间实时帧被覆盖丢弃。
                             // 长短取决于要写的字节数和当时页缓存压力（实测 0.19s ~ 2.55s）。
@@ -890,6 +904,22 @@ int main(int argc,char** argv){
         // 视频预录独立配置。0 = 不缓冲视频帧，触发时无需 flush，
         // 编码线程不会阻塞 → 起飞后一帧不丢（代价：视频从触发那一刻开始）。
         g_video_preroll_ms=log_video_preroll;
+        // 明确打出预录状态：事后核对「起飞瞬间为什么没有空档 / 为什么有空档」时
+        // 这一行就是判据。实测 video_preroll_ms=1500 会在起飞边沿造成
+        // 225~338ms 的视频缺口（18~27 帧），而 frames.csv 完全不受影响。
+        if(g_video_preroll_ms<=0){
+            fprintf(stdout,
+                    "VIDEO_PREROLL off (video_preroll_ms=0)：视频从触发时刻开始，"
+                    "触发时无 flush，起飞瞬间不丢帧；起飞前画面仅存在于 frames.csv\n");
+        }else{
+            fprintf(stdout,
+                    "VIDEO_PREROLL on (video_preroll_ms=%u)：触发时需一次性写约 %.1fMB，"
+                    "编码线程会被占用，起飞瞬间预计丢 %.0fms 视频\n",
+                    g_video_preroll_ms,
+                    (double)g_video_preroll_ms/1000.0*80.0*20000.0/1048576.0,
+                    (double)g_video_preroll_ms/1000.0*80.0*20000.0/1048576.0*60.0);
+        }
+        fflush(stdout);
         lc.postroll_ms=static_cast<int>(log_postroll);
         lc.max_seconds=static_cast<int>(log_maxsec);
         // 落地后的触发抑制窗口（毫秒）：挡住落地弹跳/碰撞引起的假起飞边沿。
