@@ -481,7 +481,16 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 [ -x "$ROOT/camera" ] || { echo 'Missing /code/fly_LicheeRV/camera'; exit 3; }
-[ "$(uname -r)" = '5.10.4-tag-' ] || { echo WRONG_KERNEL; exit 3; }
+# 内核必须是 5.10.4-tag 系列。
+# ⚠ 不能用精确相等：不同批次镜像的版本后缀不同，实测见过
+#   5.10.4-tag-（无后缀）和 5.10.4-tag-20261109 两种，精确比较会把正常的板子
+#   判成 WRONG_KERNEL 直接拒绝启动。这里只校验前缀，并打印实际版本便于核对。
+_KREL=$(uname -r)
+case "$_KREL" in
+    5.10.4-tag*) : ;;
+    *) echo "WRONG_KERNEL=$_KREL (expect 5.10.4-tag*)"; exit 3 ;;
+esac
+echo "KERNEL_OK=$_KREL"
 
 # ---------------------------------------------------------------------------
 # 1) 先抢 flock 独占锁：这是「能否启动」的唯一判据
