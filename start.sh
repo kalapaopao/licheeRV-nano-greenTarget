@@ -73,6 +73,11 @@ HTTP_ENABLE=true
 # 浏览器/显示器通常 60Hz，推 80fps 只会让浏览器丢帧、白占 USB 带宽。
 # 采集、检测、编码、录像都不受这个限制影响，只限制「发给浏览器」的帧率。
 PREVIEW_FPS_LIMIT=60
+# 录像帧率上限：只限制「写进 AVI 的帧率」，取流/检测/串口/frames.csv 仍跑满 80fps。
+# 依据 commit 4dc8d50 的归因实测：真正的瓶颈是写 SD 卡的 fwrite 延迟抖动
+# （-4fps、2.5% 丢帧），不是编码算力（硬件 VENC 不占 CPU）。
+# 降到 60 可减少约 25% 的写卡字节数，从而缓解抖动。0 = 不限制（旧行为）。
+RECORD_FPS_LIMIT=60
 DETECT_SAMPLE_STEPS=2
 DETECT_STRIDE=1
 DETECT_ENABLE=true
@@ -196,6 +201,7 @@ for cfg in $CONFIG_FILES; do
         display_enable) DISPLAY_ENABLE=$value;;
         http_enable) HTTP_ENABLE=$value;;
         preview_fps_limit) PREVIEW_FPS_LIMIT=$value;;
+record_fps_limit) RECORD_FPS_LIMIT=$value;;
         detect_sample_steps) DETECT_SAMPLE_STEPS=$value;;
         detect_stride) DETECT_STRIDE=$value;;
         detect_enable) DETECT_ENABLE=$value;;
@@ -271,6 +277,7 @@ case "$RECORD_ENABLE" in true|false) ;; *) config_error 'record_enable must be t
 case "$DISPLAY_ENABLE" in true|false) ;; *) config_error 'display_enable must be true or false';; esac
 case "$HTTP_ENABLE" in true|false) ;; *) config_error 'http_enable must be true or false';; esac
 validate_integer preview_fps_limit "$PREVIEW_FPS_LIMIT" 0 120
+validate_integer record_fps_limit "$RECORD_FPS_LIMIT" 0 120
 validate_integer detect_sample_steps "$DETECT_SAMPLE_STEPS" 1 4
 validate_integer detect_stride "$DETECT_STRIDE" 1 10
 case "$DETECT_ENABLE" in true|false) ;; *) config_error 'detect_enable must be true or false';; esac
@@ -378,7 +385,9 @@ validate_integer black_level_r "$BLC_R" 0 4095
 validate_integer black_level_gr "$BLC_GR" 0 4095
 validate_integer black_level_gb "$BLC_GB" 0 4095
 validate_integer black_level_b "$BLC_B" 0 4095
-validate_integer jpeg_quality "$JPEG_QUALITY" 75 90
+# JPEG 质量下限 50：单核板上编码+检测超出 80fps 预算，降质量是少数能减负的手段。
+# 上限 90 不变（再高体积暴涨、编码更慢）。默认 85 保持不变。
+validate_integer jpeg_quality "$JPEG_QUALITY" 50 90
 validate_integer cam_crop_width "$CAM_CROP_WIDTH" 0 1280
 [ "$RUN_SECONDS" -eq 0 ] || validate_integer run_seconds "$RUN_SECONDS" 20 300
 
@@ -417,7 +426,7 @@ export RECORD80_BLC_GB="$BLC_GB"
 export RECORD80_BLC_B="$BLC_B"
 export RECORD80_JPEG_QUALITY="$JPEG_QUALITY"
 export CAM_CROP_WIDTH="$CAM_CROP_WIDTH"
-echo "RUN_CONFIG mode=$EXPOSURE_MODE exposure_us=$MANUAL_EXP_US gain=$MANUAL_AGAIN,$MANUAL_DGAIN,$MANUAL_ISPGAIN blc=$BLC_MODE jpeg=$JPEG_QUALITY crop_w=$CAM_CROP_WIDTH duration=$DURATION record_mode=$RECORD_MODE recording=$RECORDING display_enable=$DISPLAY_ENABLE http_enable=$HTTP_ENABLE"
+echo "RUN_CONFIG mode=$EXPOSURE_MODE exposure_us=$MANUAL_EXP_US gain=$MANUAL_AGAIN,$MANUAL_DGAIN,$MANUAL_ISPGAIN blc=$BLC_MODE jpeg=$JPEG_QUALITY crop_w=$CAM_CROP_WIDTH duration=$DURATION record_mode=$RECORD_MODE recording=$RECORDING display_enable=$DISPLAY_ENABLE http_enable=$HTTP_ENABLE record_fps=$RECORD_FPS_LIMIT preview_fps=$PREVIEW_FPS_LIMIT"
 REG=0x030028c4
 ORIG=0x00200001
 TARGET=0x00210001
@@ -561,6 +570,7 @@ WEB_IP=10.133.124.1
 export DISPLAY_ENABLE="$DISPLAY_ENABLE"
 export HTTP_ENABLE="$HTTP_ENABLE"
 export PREVIEW_FPS_LIMIT="$PREVIEW_FPS_LIMIT"
+export RECORD_FPS_LIMIT="$RECORD_FPS_LIMIT"
 export DETECT_SAMPLE_STEPS="$DETECT_SAMPLE_STEPS"
 export DETECT_STRIDE="$DETECT_STRIDE"
 export DETECT_ENABLE="$DETECT_ENABLE"

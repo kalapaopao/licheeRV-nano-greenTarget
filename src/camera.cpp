@@ -181,7 +181,25 @@ static bool g_encode_on=true;
 static std::string recording_dir;
 // 网页预览限速（fps）。0 = 不限速，跟满传感器帧率。
 // 早期代码为了省 USB 带宽硬编码 20fps，导致"编码 80fps 但画面很卡"。
-static unsigned g_preview_fps_limit=0;static std::atomic<int> recording_failed(0);
+static unsigned g_preview_fps_limit=0;
+// 录像帧率上限（fps）。0 = 不限制（每个编码帧都写进 AVI，旧行为）。
+//
+// 为什么需要它：真正的瓶颈是「写 SD 卡的 fwrite 延迟抖动」，不是编码算力。
+// 依据是项目内 commit 4dc8d50 的归因实测：
+//     只开硬件编码（不写卡）  host_fps=80.00  preview_replaced=0
+//     只录像（编码+写卡）    host_fps=75.9   preview_replaced=20  <- 丢帧来自写卡
+// 结论：硬件 VENC 不占 CPU（只编码仍是 80fps），写卡只掉 4fps 却造成 2.5% 丢帧，
+// 因为 fwrite 的延迟抖动会阻塞编码线程（不是带宽不够：2.16MB/s 远低于 8~15MB/s）。
+//
+// 关键设计：这里限的是「写进 AVI 的帧率」，不是取流帧率。
+// 采集、检测、串口、frames.csv 全部维持 80fps 不变，只有录像按这个值抽样。
+// 这样算法看到的时序完全不受影响，录像文件变成 60fps（时长不变）。
+static unsigned g_record_fps_limit=0;
+// 录像抽样的时间基准（本地单调时钟，微秒）
+static gt::MonoUs g_record_last_us=0;
+// 被录像抽样主动跳过的帧数（与"来不及处理被动丢弃"区分开）
+static std::atomic<unsigned long> record_skipped(0);
+static std::atomic<int> recording_failed(0);
 static AviMjpegWriter avi;
 // Future: board-side native detection code will be added here; current code performs capture only.
 // 被哪个信号停下的：写进 run_history 的 exit 行，用来区分"正常运行完"和"被 stop.sh 停掉"
@@ -575,7 +593,24 @@ static void encoder_worker(const char* preview_dump_prefix){
                                   n,fl_bytes/1048576.0,(gt::monotonic_us()-fl_t0)/1000.0);
                         }
                         if(avi.is_open()){
-                            if(!avi.write(recording_dir,jpg.data(),jpg.size(),frame.stVFrame.u64PTS)){
+                            // 录像帧率抽样：只决定「这一帧写不写进 AVI」，
+                            // 完全不影响采集/检测/串口/frames.csv（那些都已在此之前完成）。
+                            // 用本地单调时钟做判据：不依赖 PTS 基准，也不受墙钟跳变影响。
+                            bool keep_for_record=true;
+                            if(g_record_fps_limit>0){
+                                const gt::MonoUs now_us=gt::monotonic_us();
+                                const gt::MonoUs interval_us=1000000ULL/g_record_fps_limit;
+                                if(g_record_last_us!=0 && now_us-g_record_last_us<interval_us){
+                                    keep_for_record=false;
+                                }else{
+                                    g_record_last_us=now_us;
+                                }
+                            }
+                            if(!keep_for_record){
+                                // 主动跳过：明确计数，让 video_frames.csv 的缺口可追溯，
+                                // 而不是像以前那样"看起来像丢帧，其实是抽样"。
+                                ++record_skipped;
+                            }else if(!avi.write(recording_dir,jpg.data(),jpg.size(),frame.stVFrame.u64PTS)){
                                 recording_failed=1;
                                 running=0;
                             }else{
@@ -677,6 +712,12 @@ int main(int argc,char** argv){
     if(getenv("PREVIEW_FPS_LIMIT")){
         int v=atoi(getenv("PREVIEW_FPS_LIMIT"));
         if(v>=0&&v<=120)g_preview_fps_limit=(unsigned)v;
+    }
+    // 录像帧率上限：默认 0 = 不限制（每帧都写，旧行为）。
+    // 只影响「写进 AVI 的帧率」，取流/检测/串口/frames.csv 一律维持 80fps。
+    if(getenv("RECORD_FPS_LIMIT")){
+        int v=atoi(getenv("RECORD_FPS_LIMIT"));
+        if(v>=0&&v<=120)g_record_fps_limit=(unsigned)v;
     }
 
     // ======================================================================
@@ -955,6 +996,16 @@ int main(int argc,char** argv){
         snprintf(mbuf,sizeof(mbuf),"cfg preroll_ms=%u video_preroll_ms=%u postroll_ms=%u max_seconds=%u",
                  log_preroll,log_video_preroll,log_postroll,log_maxsec);
         g_log.add_meta(mbuf);
+        // 录像帧率上限写进 meta：事后核对「video.avi 为什么是 60fps 而不是 80fps」时，
+        // 这一行就是判据。0 表示不限制（每帧都写，旧行为）。
+        // 注意：quality 是 main 里后面才解析的局部变量，这里直接读环境变量，
+        // 避免为了写一行 meta 去调整变量作用域。
+        {
+            const char* q = getenv("RECORD80_JPEG_QUALITY");
+            snprintf(mbuf,sizeof(mbuf),"cfg record_fps_limit=%u jpeg_quality=%s",
+                     g_record_fps_limit, (q && *q) ? q : "?");
+            g_log.add_meta(mbuf);
+        }
         if(!g_log.start(lc)){
             fprintf(stderr,"LOG start failed: %s\n",g_log.last_error().c_str());
             return 4;
@@ -1001,7 +1052,14 @@ int main(int argc,char** argv){
         fprintf(stderr,"Invalid RECORD80 black level value\n");return 2;
     }
     unsigned quality,auto_exp,auto_again,auto_dgain,auto_ispgain,manual_exp,manual_again,manual_dgain,manual_ispgain;
-    if(!env_u32("RECORD80_JPEG_QUALITY",85,75,90,quality) ||
+    // JPEG 质量下限从 75 放宽到 50。
+    // 原来的 75 没有任何实测或文档依据，是早期随意写死的；VENC 的 u32Qfactor
+    // 本身支持 1~99，65 完全合法。
+    // 放宽的目的是减小 JPEG 体积 -> 减少每秒写卡字节数 -> 缓解 fwrite 延迟抖动。
+    // 依据 commit 4dc8d50：真正的瓶颈是写卡的 I/O 抖动（-4fps、2.5% 丢帧），
+    // 不是编码算力（硬件 VENC 不占 CPU，只编码仍是 80.00fps）。
+    // 50 是保守下限，再低画质损失明显且收益不再线性。
+    if(!env_u32("RECORD80_JPEG_QUALITY",85,50,90,quality) ||
        !env_u32("RECORD80_AUTO_EXP_MAX_US",0,0,10000,auto_exp) ||
        !env_u32("RECORD80_AUTO_AGAIN_MAX",0,0,16384,auto_again) ||
        !env_u32("RECORD80_AUTO_DGAIN_MAX",0,0,4096,auto_dgain) ||
@@ -1844,12 +1902,15 @@ int main(int argc,char** argv){
             //   open=1 bytes=-1 文件句柄异常
             //   failed=1        写失败，后续帧会被丢弃
             DIAGF(gt::kDiagAvi,
-                  "AVI_STATE open=%d frames=%zu bytes=%ld failed=%d owner=%s\n",
+                  "AVI_STATE open=%d frames=%zu bytes=%ld failed=%d owner=%s "
+                  "rec_fps_limit=%u skipped=%lu\n",
                   avi.is_open() ? 1 : 0,
                   avi.frames(),
                   avi.bytes_written(),
                   (int)avi.failed(),
-                  avi_owner.empty() ? "-" : avi_owner.c_str());
+                  avi_owner.empty() ? "-" : avi_owner.c_str(),
+                  g_record_fps_limit,
+                  record_skipped.load());
 
             // 检测耗时；打印完把窗口统计清零
             if(det_count){
